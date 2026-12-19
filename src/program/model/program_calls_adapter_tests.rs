@@ -1525,6 +1525,127 @@ fn multi_route_call_keeps_every_route() {
     assert_eq!(census.adapter_multi_route_sites, 1, "{census:#?}");
 }
 
+/// ENG-708's census of `Caller`'s `Foo()` call, its exact edge given, by assignment, a route to
+/// `Bar`, then `platforms` platform-method routes (`Text::strlen`, `Text::strpos`, ...), then
+/// `cond` on every route: (two-reading sites, platform routes, multi-route sites, routes dropped,
+/// the call's resolution).
+fn two_reading_census(
+    platforms: usize,
+    cond: crate::program::resolve::edge::Condition,
+) -> (usize, usize, usize, usize, Resolution) {
+    use crate::program::resolve::edge::{BuiltinId, Evidence, Witness};
+    let cu = "codeunit 50101 \"W\"\n{\n    procedure Foo()\n    begin\n    end;\n\n    procedure Bar()\n    begin\n    end;\n\n    procedure Caller()\n    begin\n        Foo();\n    end;\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("app.json"),
+        r#"{"id":"b3b3b3b3-0000-0000-0000-000000000708","name":"B3 Adapter 708","publisher":"T","version":"1.0.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/w.al"), cu).unwrap();
+    let (ctx, mut report, l3) = build_models(dir.path()).unwrap();
+    let bar = ctx
+        .graph
+        .routines
+        .iter()
+        .find(|n| n.id.name_lc == "bar")
+        .unwrap()
+        .id
+        .clone();
+    let ce = report
+        .edges
+        .iter_mut()
+        .find(|ce| ce.edge.from.name_lc == "caller" && ce.edge.kind == EdgeKind::Call)
+        .unwrap();
+    assert_eq!(ce.edge.shape, DispatchShape::Exact, "precondition");
+    let mut second = ce.edge.routes[0].clone();
+    second.target = RouteTarget::Routine(bar);
+    ce.edge.routes.push(second);
+    for name in ["Text::strlen", "Text::strpos"].into_iter().take(platforms) {
+        let id = BuiltinId(name.into());
+        ce.edge.routes.push(crate::program::resolve::edge::Route {
+            target: RouteTarget::Builtin(id.clone()),
+            evidence: Evidence::Catalog,
+            conditions: vec![],
+            witness: Witness::CatalogEntry {
+                id,
+                catalog_version: "test".into(),
+            },
+            receiver_tier: None,
+        });
+    }
+    for r in &mut ce.edge.routes {
+        r.conditions.push(cond);
+    }
+
+    let (calls, c) = resolved_calls_from_program(report.edge_view(), &ctx, &l3, true);
+    let ws = &l3.workspace;
+    let caller = ws.routines.iter().find(|r| r.name == "Caller").unwrap();
+    let got = at(&calls, &caller.call_sites[0].id);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    (
+        c.adapter_two_reading_sites,
+        c.adapter_two_reading_platform_routes,
+        c.adapter_multi_route_sites,
+        c.adapter_routes_dropped,
+        got[0].resolution,
+    )
+}
+
+/// ENG-708: a two-reading edge (ENG-707's `mark_two_readings`) converts as the ambiguous candidate
+/// set of its routines, as by design: the census counts the site and its platform route apart,
+/// outside `losses()`. Only the shapes `mark_two_readings` makes count so; any other conditional
+/// multi-route edge stays a loss (orchestrator; review r1, Opus P2, sol P3):
+/// - `SomeBuilds`, two routines + the platform method (ENG-651/659's pair): two-reading;
+/// - `SomeBuilds`, two routines only (ENG-659's own extension beside its base): two-reading;
+/// - `AmbiguousDispatch`, two routines + the platform method (ENG-173/707, the argument types
+///   decide): two-reading;
+/// - `AmbiguousDispatch`, two routines only (a table's own overload set made Exact by the record
+///   rule, no platform route): a loss (`adapter_multi_route_sites`);
+/// - `ManualBinding`, two routines + the platform method (not the mark, though no route fires by
+///   default): a loss, and its platform route `adapter_routes_dropped`;
+/// - `SomeBuilds`, two routines + two platform methods (no producer makes it): a loss, both
+///   platform routes dropped (review r2, Opus P3-1).
+///
+/// No row for a dependency procedure (`AbiSymbol`) beside the platform method: `record_target`
+/// keeps it (`adapter_ambiguous_dependency_candidates`) before either new counter is read. None
+/// for a non-`Exact` or one-route edge: the branch is entered only for an `Exact` edge with more
+/// than one route, so `two_reading`'s own shape and count tests cannot change a census.
+///
+/// Discrimination (2026-12-18): keying the test on "no route fires by default" fails the
+/// `ManualBinding` row; accepting `AmbiguousDispatch` with no platform route fails the overload
+/// row; counting the platform route as dropped fails the first and third rows; dropping the
+/// `SomeBuilds` arm's limit of one platform route fails the last row.
+#[test]
+fn only_a_two_reading_call_is_no_adapter_loss() {
+    use crate::program::resolve::edge::Condition::{AmbiguousDispatch, ManualBinding, SomeBuilds};
+    let rows = [
+        (1, SomeBuilds),
+        (0, SomeBuilds),
+        (1, AmbiguousDispatch),
+        (0, AmbiguousDispatch),
+        (1, ManualBinding),
+        (2, SomeBuilds),
+    ];
+    let got: Vec<_> = rows
+        .iter()
+        .map(|&(p, c)| two_reading_census(p, c))
+        .collect();
+    let amb = Resolution::Ambiguous;
+    assert_eq!(
+        got,
+        vec![
+            (1, 1, 0, 0, amb),
+            (1, 0, 0, 0, amb),
+            (1, 1, 0, 0, amb),
+            (0, 0, 1, 0, amb),
+            (0, 0, 1, 1, amb),
+            (0, 0, 1, 2, amb),
+        ],
+        "(two_reading_sites, platform_routes, multi_route_sites, routes_dropped, resolution)"
+    );
+}
+
 /// S3.5, precondition by assignment: the op is given a key no expression has
 /// (#160 §5.3: `u32::MAX - e` for the record op AND its own operation site, one
 /// key kept shared; it used to move the op's anchor, which no longer unpairs
@@ -1678,6 +1799,82 @@ fn cross_app_census_has_no_losses_with_a_dependency_body() {
     );
 }
 
+/// ENG-691: a workspace `Round(x)` whose only `GetDefaultRoundingPrecision` subscriber is in a
+/// source dependency. The single-app model holds no dependency body, so the subscriber is outside
+/// it: no edge and no loss, counted in `adapter_platform_event_dependency_routes` (CDO's 318 such
+/// routes, all System Application subscribers, failed the CDO loss gate). The cross-app model
+/// holds the subscriber, so its route converts and nothing is counted.
+///
+/// Discrimination (2026-12-19): counting the outside subscriber as `adapter_routes_dropped`
+/// again fails it (`losses`: `[("adapter_routes_dropped", 1)]`); restored, it passes.
+#[test]
+fn a_dependency_platform_event_subscriber_is_no_adapter_loss() {
+    let dep_src = "codeunit 2000000004 \"UI Helper Triggers\"\n{\n    [BusinessEvent(false)]\n    procedure GetDefaultRoundingPrecision(var AmountRoundingPrecision: Decimal)\n    begin\n    end;\n}\n";
+    let dep_subs = "codeunit 60020 \"Dep Subs\"\n{\n    [EventSubscriber(ObjectType::Codeunit, Codeunit::\"UI Helper Triggers\", 'GetDefaultRoundingPrecision', '', false, false)]\n    local procedure OnGetPrecision(var AmountRoundingPrecision: Decimal)\n    begin\n        AmountRoundingPrecision := 0.01;\n    end;\n}\n";
+    let symbols = r#"{"Codeunits":[{"Id":2000000004,"Name":"UI Helper Triggers","Methods":[{"Name":"GetDefaultRoundingPrecision","Parameters":[{"Name":"AmountRoundingPrecision","IsVar":true,"TypeDefinition":{"Name":"Decimal"}}]}]},{"Id":60020,"Name":"Dep Subs","Methods":[]}]}"#;
+    let ws_src = "codeunit 50101 \"W\"\n{\n    procedure Caller(): Decimal\n    begin\n        exit(Round(1.5));\n    end;\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    write_workspace(
+        dir.path(),
+        &[("src/w.al", ws_src)],
+        Some((
+            symbols,
+            &[
+                ("src/UiHelper.Codeunit.al", dep_src),
+                ("src/DepSubs.Codeunit.al", dep_subs),
+            ],
+        )),
+    );
+    let census = adapter_census_for_workspace(dir.path()).unwrap();
+    assert_eq!(census.losses(), vec![], "{census:#?}");
+    assert_eq!(
+        census.adapter_platform_event_dependency_routes, 1,
+        "precondition: the Round site's route reaches the dependency subscriber: {census:#?}"
+    );
+    let cross = adapter_census_for_workspace_cross_app(dir.path()).unwrap();
+    assert_eq!(cross.losses(), vec![], "{cross:#?}");
+}
+
+/// ENG-691, the other side of [`a_dependency_platform_event_subscriber_is_no_adapter_loss`]: a
+/// WORKSPACE subscriber the model lacks (precondition by assignment: its `j2_row` entry removed)
+/// is a loss, one `adapter_routes_dropped`, never the dependency counter.
+///
+/// Discrimination (2026-12-19): counting `MissingFromModel` as a dependency route fails it
+/// (`adapter_routes_dropped`: `left: 0, right: 1`); restored, it passes.
+#[test]
+fn a_workspace_platform_event_subscriber_missing_from_the_model_is_a_loss() {
+    let platform = "codeunit 2000000004 \"UI Helper Triggers\"\n{\n    [BusinessEvent(false)]\n    procedure GetDefaultRoundingPrecision(var AmountRoundingPrecision: Decimal)\n    begin\n    end;\n}\n";
+    let subs = "codeunit 50692 \"R Subs\"\n{\n    [EventSubscriber(ObjectType::Codeunit, Codeunit::\"UI Helper Triggers\", 'GetDefaultRoundingPrecision', '', false, false)]\n    local procedure OnGetPrecision(var AmountRoundingPrecision: Decimal)\n    begin\n        AmountRoundingPrecision := 0.01;\n    end;\n}\n";
+    let caller = "codeunit 50101 \"W\"\n{\n    procedure Caller(): Decimal\n    begin\n        exit(Round(1.5));\n    end;\n}\n";
+    let a = adapt_rows_with(
+        &[
+            ("src/p.al", platform),
+            ("src/s.al", subs),
+            ("src/w.al", caller),
+        ],
+        None,
+        |rows, ctx| {
+            let sub: Vec<RoutineNodeId> = ctx
+                .graph()
+                .routines
+                .iter()
+                .filter(|r| {
+                    r.id.object.app == ctx.primary_app_ref && &*r.id.name_lc == "ongetprecision"
+                })
+                .map(|r| r.id.clone())
+                .collect();
+            assert_eq!(sub.len(), 1, "precondition: one workspace subscriber");
+            assert!(
+                rows.row_nodes.j2_row.remove(&sub[0]).is_some(),
+                "precondition: the subscriber had a model row"
+            );
+        },
+    );
+    let c = &a.census;
+    assert_eq!(c.adapter_routes_dropped, 1, "{c:#?}");
+    assert_eq!(c.adapter_platform_event_dependency_routes, 0, "{c:#?}");
+}
+
 /// T4b (#160 §5.4): two source-bearing dependencies each hold `src/Main.al`
 /// with IDENTICAL text (so identical `ExprId`s), each calling its own
 /// `Helper()`. The two files get two `FileIx`, and each app's site pairs with
@@ -1813,4 +2010,57 @@ fn two_apps_same_path_same_expr_pair_within_their_app() {
             "{app:?}: the pair's program key names this app's Main.al"
         );
     }
+}
+
+/// ENG-706: the write-transaction query fact (`PCallSite::write_txn_query`, read by
+/// `pending_writes` as a commit guard) only for a call whose platform route fires by default. A
+/// bare `IsInWriteTransaction()` beside a maybe-absent own procedure of the name (two readings)
+/// gets none; the same call with no own procedure does. `pending_writes` declines the
+/// two-reading guard on its own today too (its condition call converts as ambiguous), so the
+/// CLI row cannot fail on this guard: this pins the fact itself.
+///
+/// Discrimination (2026-12-18): the fact read from every route (no `fires_by_default`) fails the
+/// first row (`true`); restored, passes.
+#[test]
+fn a_two_reading_is_in_write_transaction_is_no_write_txn_query() {
+    let flag = |own: &str| -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            r#"{"id":"b3b3b3b3-0000-0000-0000-000000000706","name":"B3 Adapter 706","publisher":"T","version":"1.0.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let cu = format!(
+            "#define OTHER\ncodeunit 50106 \"W\"\n{{\n{own}\n    procedure Caller()\n    begin\n#if not FEATURE\n        if IsInWriteTransaction() then\n            Commit();\n#endif\n    end;\n}}\n"
+        );
+        std::fs::write(dir.path().join("src/w.al"), cu).unwrap();
+        let inputs = crate::program::inputs::WorkspaceInputs::read(dir.path(), &Default::default());
+        let m = assemble_and_resolve_workspace_program(
+            &inputs,
+            false,
+            crate::program::model::workspace::AssemblyNeeds::BASE,
+        )
+        .expect("a model");
+        let caller = m
+            .workspace
+            .routines
+            .iter()
+            .find(|r| r.name == "Caller")
+            .expect("precondition: Caller");
+        // Review r2 (Opus P3-2): the `IsInWriteTransaction` site itself, not the `Commit` beside it.
+        let site = caller
+            .call_sites
+            .iter()
+            .find(|c| al_syntax::eq_fold_identifier(&c.callee_text, "IsInWriteTransaction"))
+            .unwrap_or_else(|| panic!("precondition: the call site: {:?}", caller.call_sites));
+        site.write_txn_query
+    };
+    let maybe_absent =
+        "#if FEATURE\n    procedure IsInWriteTransaction(): Boolean\n    begin\n    end;\n#endif";
+    assert_eq!(
+        (flag(maybe_absent), flag("")),
+        (false, true),
+        "(own procedure maybe absent, none)"
+    );
 }

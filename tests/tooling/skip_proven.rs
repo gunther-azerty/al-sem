@@ -947,6 +947,402 @@ fn unreadable_tree_key_failure_records_nothing() {
     assert_eq!(fx.records(), before, "a record was written: {}", r.text);
 }
 
+/// ⟨TLS-397⟩ A stub `tool` that exits `rc` when its arguments match the shell
+/// pattern `when`, and otherwise hands over to the real one.
+fn stub_fails(fx: &Fx, tool: &str, when: &str, rc: u8) {
+    let bin = fx.root.join("stub/bin");
+    exe(
+        &bin.join(tool),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in {when}) exit {rc} ;; esac\nexec '{}' \"$@\"\n",
+            real(tool, &bin).display()
+        ),
+    );
+}
+
+/// ⟨TLS-397⟩ A recorded tree, then `--skip-proven` under a fault: it must skip
+/// nothing, say `why`, and write no record.
+fn refuses_under_fault(fx: &Fx, env: &[(&str, &str)], why: &str) {
+    let before = fx.records();
+    let r = fx.skip(env);
+    assert!(r.skipped().is_empty(), "{}", r.text);
+    assert!(
+        r.text.contains(&format!("no phase can be skipped: {why}")),
+        "{}",
+        r.text
+    );
+    assert_eq!(fx.records(), before, "a record was written: {}", r.text);
+}
+
+/// ⟨TLS-397⟩ A failed `git ls-tree` in `pass_in` refuses. The `git ls-tree | awk`
+/// pipe sees git's status only through cdo-gate's `set -o pipefail`; this pins it.
+///
+/// Proof (/work/.al-sem/tools-notes/tls397/proofs.md): `local -; set +o pipefail`
+/// in `pass_in` -> the run records under the empty tree's key (red).
+#[test]
+fn failed_tree_listing_records_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    stub_fails(&fx, "git", "*\" ls-tree -r --full-tree HEAD\"", 1);
+    refuses_under_fault(&fx, &[], "git ls-tree failed");
+}
+
+/// ⟨TLS-397⟩ A failed list of the keyed scripts in `pass_in` refuses. On master
+/// it left `keep` empty: the scripts were keyed by name only, and the run
+/// recorded. The stub `paste` fails only on that list (it holds
+/// `scripts/target_heal.py`, the last of `pass_scripts_all`).
+///
+/// Proof: master's unchecked `keep=" $(...) "` back -> the run records (red).
+#[test]
+fn failed_keyed_script_list_records_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    let bin = fx.root.join("stub/bin");
+    exe(
+        &bin.join("paste"),
+        &format!(
+            "#!/bin/sh\nf=$(mktemp) || exit 1\ncat >\"$f\"\n\
+             if grep -qx scripts/target_heal.py \"$f\"; then rm -f \"$f\"; exit 1; fi\n\
+             '{}' \"$@\" <\"$f\"; rc=$?; rm -f \"$f\"; exit $rc\n",
+            real("paste", &bin).display()
+        ),
+    );
+    refuses_under_fault(&fx, &[], "the keyed script list failed");
+}
+
+/// ⟨TLS-397⟩ The tracked-symlink listing (TLS-384) failing refuses. The report-only
+/// inputs key lists the same way first (`pass_ikey_links`), so the stub `git`
+/// fails only the second `ls-files -s -z`: the guard's own.
+///
+/// Proof: its `|| { echo ...; return; }` dropped -> the run skips (red).
+#[test]
+fn failed_symlink_listing_records_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    let bin = fx.root.join("stub/bin");
+    exe(
+        &bin.join("git"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *\" ls-files -s -z\")\n\
+             n=$(($(cat \"$STUB_FX/lsfiles.n\" 2>/dev/null || echo 0) + 1))\n\
+             echo $n >\"$STUB_FX/lsfiles.n\"; [ $n -ne 2 ] || exit 1 ;; esac\n\
+             exec '{}' \"$@\"\n",
+            real("git", &bin).display()
+        ),
+    );
+    refuses_under_fault(&fx, &[], "cannot list the tracked symlinks");
+    let n = std::fs::read_to_string(fx.root.join("lsfiles.n")).unwrap();
+    assert_eq!(
+        n.trim(),
+        "2",
+        "precondition: two listings, the guard's second"
+    );
+}
+
+/// ⟨TLS-397⟩ The tracked-symlink count (TLS-384) failing refuses. The stub prints
+/// a well-formed `0` and exits 2, so only the status half of the check sees it.
+///
+/// Proof: `$? -le 1 &&` dropped from the check -> the count reads as 0 and the
+/// run skips (red).
+#[test]
+fn failed_symlink_count_records_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    let bin = fx.root.join("stub/bin");
+    exe(
+        &bin.join("grep"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in \"-zc ^120000 \"*) echo 0; exit 2 ;; esac\nexec '{}' \"$@\"\n",
+            real("grep", &bin).display()
+        ),
+    );
+    refuses_under_fault(&fx, &[], "cannot count the tracked symlinks");
+}
+
+/// ⟨TLS-397⟩ The start-up environment scan (TLS-384) failing refuses. The stub
+/// `paste` fails only on the scan's input (it holds the planted refused name).
+///
+/// Proof: the scan's `|| pass_env_refused=...` dropped -> the refused name is
+/// lost and the run skips (red).
+#[test]
+fn failed_env_scan_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    let bin = fx.root.join("stub/bin");
+    exe(
+        &bin.join("paste"),
+        &format!(
+            "#!/bin/sh\nf=$(mktemp) || exit 1\ncat >\"$f\"\n\
+             if grep -q RUST_TEST_SHUFFLE \"$f\"; then rm -f \"$f\"; exit 1; fi\n\
+             '{}' \"$@\" <\"$f\"; rc=$?; rm -f \"$f\"; exit $rc\n",
+            real("paste", &bin).display()
+        ),
+    );
+    refuses_under_fault(
+        &fx,
+        &[("RUST_TEST_SHUFFLE", "1")],
+        "the environment sets (the environment could not be read)",
+    );
+}
+
+/// ⟨TLS-397⟩ An inherited `nocasematch` (bash turns on what `BASHOPTS` names)
+/// cannot make the env rule's exact names match another case:
+/// `CARGO_BUILD_jobs` is refused, not the harmless `CARGO_BUILD_JOBS`.
+///
+/// Proof: `shopt -u nocasematch` dropped -> the name passes as harmless and the
+/// run skips (red).
+#[test]
+fn nocasematch_keeps_the_env_rule_exact() {
+    let on = crate::clean_env::command("bash")
+        .args(["-c", "shopt -q nocasematch"])
+        .env("BASHOPTS", "nocasematch")
+        .status()
+        .unwrap();
+    assert!(on.success(), "precondition: bash applies BASHOPTS");
+    let fx = Fx::new();
+    fx.record();
+    refuses_under_fault(
+        &fx,
+        &[("BASHOPTS", "nocasematch"), ("CARGO_BUILD_jobs", "1")],
+        "the environment sets CARGO_BUILD_jobs",
+    );
+}
+
+/// ⟨TLS-398⟩ A recorded tree, then `--skip-proven` under a fault that leaves the run
+/// keyed but a phase without a key: nothing skips, each phase says `no ctx: why`,
+/// and no record is written.
+fn no_key_under_fault(fx: &Fx, env: &[(&str, &str)], why: &str) {
+    let before = fx.records();
+    let r = fx.skip(env);
+    assert!(r.skipped().is_empty(), "{}", r.text);
+    assert!(r.text.contains(&format!("no ctx: {why}")), "{}", r.text);
+    assert_eq!(fx.records(), before, "a record was written: {}", r.text);
+}
+
+/// ⟨TLS-398⟩ 1a. The submodule check's grep failing refuses (its 1 is "none", 2
+/// is no answer). Proof: red on master's script (`|| true` read 2 as "none").
+#[test]
+fn failed_submodule_check_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    // `pass_grep` hands grep its text as a file, the last argument.
+    stub_fails(&fx, "grep", "\"-m 1 ^160000 \"*", 2);
+    refuses_under_fault(&fx, &[], "the checkout: cannot check for submodules");
+}
+
+/// ⟨TLS-398⟩ 1b. The assume-unchanged check's grep failing refuses. On master an
+/// assume-unchanged file, edited, read as clean, and the phases skipped on HEAD's
+/// tree. Proof: red on master's script (it skips).
+#[test]
+fn failed_assume_unchanged_check_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    crate::git::run(
+        &fx.repo(),
+        &["update-index", "--assume-unchanged", "src/x.rs"],
+    );
+    append(&fx.repo().join("src/x.rs"), "fn y() {}\n");
+    stub_fails(&fx, "grep", "\"-m 1 -v ^H \"*", 2);
+    refuses_under_fault(
+        &fx,
+        &[],
+        "the checkout: cannot check for files git does not compare",
+    );
+}
+
+/// ⟨TLS-398⟩ 1c. The grammar clone's status filter failing refuses. On master a
+/// modified grammar file read as clean, and the key holds only the clone's HEAD.
+/// Proof: red on master's script (it skips).
+#[test]
+fn failed_grammar_status_filter_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    append(&fx.grammar().join("grammar.js"), "v2\n");
+    stub_fails(&fx, "grep", "*__pycache__/*", 2);
+    refuses_under_fault(&fx, &[], "cannot filter the grammar clone's status");
+}
+
+/// ⟨TLS-398⟩ 1d. The CDO workspace's status filter failing refuses. On master a
+/// modified tracked `.al` read as clean, and the key holds only the workspace's
+/// HEAD. Proof: red on master's script (it skips).
+#[test]
+fn failed_workspace_status_filter_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    append(&fx.cdo().join("Cloud/x.al"), "// edited\n");
+    stub_fails(&fx, "grep", "*alpackages*", 2);
+    refuses_under_fault(&fx, &[], "cannot filter the CDO workspace's status");
+}
+
+/// ⟨TLS-398⟩ 2. A failed write of the context file refuses. A stub `mkdir` makes
+/// `<run>/pass/ctx` a folder as the run's `pass/` is made (the run folder's name
+/// cannot be planted first), so the write fails. Not reproduced on master: its
+/// record writer reads the context again and gave up ("could not write the pass
+/// record"). Proof: the new `|| { pass_fail=…; }` dropped -> red.
+#[test]
+fn failed_context_write_records_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    plant_dir_in_pass(&fx, "ctx");
+    refuses_under_fault(&fx, &[], "cannot write the context file");
+}
+
+/// A stub `mkdir` that makes `<run>/pass/<name>` a folder as the run's `pass/` is
+/// made (the run folder's name cannot be planted first), so a write to that file
+/// fails.
+fn plant_dir_in_pass(fx: &Fx, name: &str) {
+    let bin = fx.root.join("stub/bin");
+    let mkdir = real("mkdir", &bin);
+    exe(
+        &bin.join("mkdir"),
+        &format!(
+            "#!/bin/sh\n'{m}' \"$@\" || exit\n\
+             if [ \"$1\" = -p ] && [ $# -eq 2 ]; then\n\
+             case \"$2\" in */cdo-gate-logs/*/pass) '{m}' -p \"$2/{name}\" ;; esac; fi\n",
+            m = mkdir.display()
+        ),
+    );
+}
+
+/// ⟨TLS-398⟩ 3. A failed read of the workspace's HEAD refuses. On master the key
+/// then held no workspace commit. Proof: red on master's script (it recorded).
+#[test]
+fn failed_workspace_head_records_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    let when = format!("\"-C {} rev-parse HEAD\"", fx.cdo().display());
+    stub_fails(&fx, "git", &when, 1);
+    refuses_under_fault(&fx, &[], "no commit in the CDO workspace");
+}
+
+/// ⟨TLS-398⟩ 4a. A failed read of a phase's tree key gives that phase no key.
+/// Proof: red on master's script (`in=` empty, and the run recorded).
+#[test]
+fn failed_tree_key_read_records_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    stub_fails(&fx, "cat", "*/pass/in.*", 1);
+    no_key_under_fault(&fx, &[], "cannot read the tree key");
+}
+
+/// ⟨TLS-398⟩ 4b. A failed read of the context file gives each phase no key. Not
+/// reproduced on master, for the same reason as 2. Proof: the new check dropped
+/// -> red.
+#[test]
+fn failed_context_read_records_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    stub_fails(&fx, "cat", "*/pass/ctx", 1);
+    no_key_under_fault(&fx, &[], "cannot hash the context");
+}
+
+/// ⟨TLS-398⟩ 5. A failed read of a phase's command gives that phase no key.
+/// Proof: red on master's script (an empty command, and the run recorded).
+#[test]
+fn failed_phase_command_records_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    stub_fails(&fx, "cat", "*/pass/*.cmd", 1);
+    no_key_under_fault(&fx, &[], "cannot record the phase command");
+}
+
+/// ⟨TLS-398⟩ 6. A failed list of the `LC_*`/`CLICOLOR*` names refuses. On master
+/// the key then held none of them, so a run with a new `LC_` value matched the
+/// record. Proof: red on master's script (it skips).
+#[test]
+fn failed_locale_name_list_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    stub_fails(&fx, "grep", "\"-E ^(LC_|CLICOLOR) \"*", 2);
+    refuses_under_fault(
+        &fx,
+        &[("LC_TLS398", "x")],
+        "cannot list the LC_* and CLICOLOR* names",
+    );
+}
+
+/// ⟨TLS-398⟩ 7 (sol r1 P1-1). A temp file `pass_grep` cannot make is no answer,
+/// never "none": a here-string bash could not make gave status 1, grep's "none",
+/// so a full $TMPDIR read every clean check as clean. The edited assume-unchanged
+/// file is what the first such check would have let through. Proof: pass_grep's
+/// `return 2` on a failed mktemp made `return 1` -> red (the phases skip).
+#[test]
+fn failed_temp_file_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    crate::git::run(
+        &fx.repo(),
+        &["update-index", "--assume-unchanged", "src/x.rs"],
+    );
+    append(&fx.repo().join("src/x.rs"), "fn y() {}\n");
+    stub_fails(&fx, "mktemp", "*", 1);
+    refuses_under_fault(&fx, &[], "the checkout: cannot check for submodules");
+}
+
+/// ⟨TLS-398⟩ 8 (sol r1 P1-2). A config file the key cannot hash refuses: it was
+/// keyed as "unreadable", a value two faulted runs shared whatever the file held.
+/// Proof: red on master's script (it skips).
+#[test]
+fn unreadable_config_refuses() {
+    let fx = Fx::new();
+    let config = fx.root.join("home/.al-sem/config.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    write(&config, "{}\n");
+    fx.record();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&config).is_ok() {
+        return; // root reads any file: no fault to inject
+    }
+    let why = format!("cannot hash {}", config.display());
+    refuses_under_fault(&fx, &[], &why);
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// ⟨TLS-398⟩ 9 (sol r1 P1-4). A failed symlink scan of the grammar clone refuses:
+/// its status was lost in `done < <(find ...)`, so a link out of the clone went
+/// unseen. Proof: red on master's script (it skips).
+#[test]
+fn failed_grammar_symlink_scan_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    let g = fx.grammar().display().to_string();
+    stub_fails(
+        &fx,
+        "find",
+        &format!("\"-P {g} -path {g}/.git -prune -o -type l \"*"),
+        1,
+    );
+    refuses_under_fault(&fx, &[], "cannot scan the grammar clone for symlinks");
+}
+
+/// ⟨TLS-398⟩ 11 (Opus r1 P2-1). A file system type `stat` cannot read refuses:
+/// two failed reads were two equal empty strings, and the check passed. Proof:
+/// red on master's script (it skips).
+#[test]
+fn failed_file_system_type_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    stub_fails(&fx, "stat", "\"-f -c %T \"*", 1);
+    refuses_under_fault(&fx, &[], "cannot read the file system type of");
+}
+
+/// ⟨TLS-398⟩ 10 (sol r1 P1-4). A failed symlink scan of the CDO workspace refuses:
+/// its status was ignored, so a link to a package outside went unseen. Proof: red
+/// on master's script (it skips).
+#[test]
+fn failed_workspace_symlink_scan_refuses() {
+    let fx = Fx::new();
+    fx.record();
+    let w = fx.cdo().display().to_string();
+    stub_fails(
+        &fx,
+        "find",
+        &format!("\"-P {w} -path {w}/.git -prune -o -type l \"*"),
+        1,
+    );
+    refuses_under_fault(&fx, &[], "cannot scan the CDO workspace for symlinks");
+}
+
 /// ⟨TLS-290⟩ ALSEM_REMOTE_GATE (ci-steps' test-step switch; no phase runs ci-steps)
 /// is harmless: a run with it set records, and a `--skip-proven` with it set skips.
 /// Its test hook ALSEM_REMOTE_GATE_TIMEOUT_S stays refused.
@@ -1099,18 +1495,13 @@ fn record_conditions() {
     );
     // The file system types differ (a stub `stat -f`): no record.
     unchanged("file systems", &[("STUB_FS", "xfs")], 0);
-    // A folder the walk cannot read (made before the run): no record. Root
-    // reads every folder, so the case needs another user.
-    let uid = std::process::Command::new("id").arg("-u").output().unwrap();
-    if String::from_utf8_lossy(&uid.stdout).trim() != "0" {
-        let sealed = fx.grammar().join("sealed");
-        std::fs::create_dir_all(&sealed).unwrap();
-        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let r = unchanged("find error", &[], 0);
-        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(r.text.contains("ctime walk: find failed"), "{}", r.text);
-        std::fs::remove_dir(&sealed).unwrap();
-    }
+    // The walk's find failing: no record. (⟨TLS-398⟩ A folder sealed before the
+    // run is now refused earlier, by the symlink scan of the same roots, so the
+    // walk's own find is failed by a stub.)
+    stub_fails(&fx, "find", "*\"-prune -o -cnewer \"*", 1);
+    let r = unchanged("find error", &[], 0);
+    std::fs::remove_file(fx.root.join("stub/bin/find")).unwrap();
+    assert!(r.text.contains("ctime walk: find failed"), "{}", r.text);
     // A failing run and a VOID run: no record.
     unchanged("failing", &[("STUB_FAIL", "--test lsp")], 1);
     let sleep_log = fx.root.join("sleep.jsonl");
@@ -1265,6 +1656,616 @@ fn end_revalidation_fails_a_moved_run() {
         assert_eq!(replay.status.code(), Some(1), "{what}: {replayed}");
         assert!(replayed.contains(line), "{what}: {replayed}");
     }
+}
+
+const MOVED: &str = "cdo-gate:   inputs moved during the run after phases were skipped as proven: ";
+
+/// ⟨TLS-401⟩ A recorded tree, then `--skip-proven` where `lib` runs (a new
+/// executable) and changes a tracked file while the other five skip.
+fn moved_skip_run(fx: &Fx) -> Run {
+    fx.set_exe("lib", "stub lib v2\n");
+    let act = format!("echo z >> '{}'", fx.repo().join("src/x.rs").display());
+    fx.gate(
+        &["--skip-proven"],
+        &[("STUB_ON", "--exact"), ("STUB_DO", &act)],
+    )
+}
+
+/// `--summary=<logs>` of a past run.
+fn replay(fx: &Fx, logs: &Path) -> Run {
+    let out = crate::clean_env::command("bash")
+        .arg(fx.repo().join("scripts/cdo-gate"))
+        .arg(format!("--summary={}", logs.display()))
+        .output()
+        .unwrap();
+    Run {
+        code: out.status.code(),
+        text: String::from_utf8_lossy(&out.stdout).into_owned(),
+    }
+}
+
+/// ⟨TLS-401⟩ 1. A moved run that skipped FAILs although its copy of the end
+/// recheck failed: master FAILed only on the copy (`inputs-moved`), so a failed
+/// `cp` read as PASS. Proof: red on master's script (exit 0, a false pass).
+#[test]
+fn failed_moved_copy_still_fails() {
+    let fx = Fx::new();
+    fx.record();
+    stub_fails(&fx, "cp", "*inputs-moved*", 1);
+    let r = moved_skip_run(&fx);
+    assert_eq!(
+        r.skipped().len(),
+        5,
+        "precondition, five skipped: {}",
+        r.text
+    );
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    assert!(r.text.contains(MOVED), "{}", r.text);
+}
+
+/// ⟨TLS-401⟩ 2. A moved run that skipped FAILs although the end recheck could
+/// not be stored, and says its replay cannot show why. On master the store's
+/// failure lost the answer (and the copy of a folder failed): PASS. Proof: red on
+/// master's script; the in-memory verdict dropped -> red.
+#[test]
+fn failed_recheck_store_still_fails() {
+    let fx = Fx::new();
+    fx.record();
+    plant_dir_in_pass(&fx, "recheck");
+    let r = moved_skip_run(&fx);
+    assert_eq!(
+        r.skipped().len(),
+        5,
+        "precondition, five skipped: {}",
+        r.text
+    );
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    assert!(r.text.contains(MOVED), "{}", r.text);
+    assert!(
+        r.text.contains("cannot store the end revalidation"),
+        "{}",
+        r.text
+    );
+    assert_eq!(end_of(&fx, &r)["inputs_moved"], true, "{}", r.text);
+    // (sol r1) The replay cannot read the stored answer: a FAIL, never a PASS.
+    let again = replay(&fx, &r.logs());
+    assert_eq!(again.code, Some(1), "{}", again.text);
+    assert!(again.text.contains("cannot be read"), "{}", again.text);
+    // (Opus r1 P2) The run kept its "not judged" marker, which says why.
+    assert!(
+        again.text.contains("was not stored: not judged"),
+        "{}",
+        again.text
+    );
+}
+
+/// ⟨TLS-401⟩ 2b (Opus r1 P1). A recheck whose cargo listing cannot be written at
+/// the end is no "nothing moved": `pass_listing` set no reason, so the recheck
+/// printed an empty line, which `$(…)` read as nothing. A run that skipped then
+/// FAILs. Proof: the listing write's check and the recheck's default reason both
+/// dropped -> red (a PASS).
+#[test]
+fn failed_end_listing_write_fails_a_skip() {
+    let fx = Fx::new();
+    fx.record();
+    plant_dir_in_pass(&fx, "bins.end");
+    let r = fx.gate(&["--skip-proven"], &[]);
+    assert_eq!(
+        r.skipped().len(),
+        6,
+        "precondition, all skipped: {}",
+        r.text
+    );
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    assert!(r.text.contains(MOVED), "{}", r.text);
+    assert!(
+        r.text.contains("cannot write the cargo listing"),
+        "{}",
+        r.text
+    );
+}
+
+/// ⟨TLS-401⟩ 3. A run with no skip whose inputs moved and whose end recheck
+/// could not be stored writes no record. The moved input is the per-user config
+/// (in the context, outside the checkout): a tracked file is caught again by the
+/// record's own HEAD-tree check. On master the stored answer was lost, so the run
+/// recorded. Proof: red on master's script; pass_record's in-memory check
+/// dropped -> red.
+#[test]
+fn failed_recheck_store_records_nothing() {
+    let fx = Fx::new();
+    plant_dir_in_pass(&fx, "recheck");
+    let act = format!(
+        "mkdir -p '{0}' && echo '{{}}' > '{0}/config.json'",
+        fx.root.join("home/.al-sem").display()
+    );
+    let r = fx.gate(&[], &[("STUB_ON", "--exact"), ("STUB_DO", &act)]);
+    assert!(fx.records().is_empty(), "recorded: {}", r.text);
+    assert!(
+        r.text
+            .contains("cdo-gate: no pass record: the context changed"),
+        "{}",
+        r.text
+    );
+    assert_eq!(end_of(&fx, &r)["inputs_moved"], true, "{}", r.text);
+    // Nothing skipped: the run's verdict does not depend on the lost answer, so
+    // it drops its marker, and the replay gives the live verdict.
+    let again = replay(&fx, &r.logs());
+    assert_eq!(again.code, r.code, "{}\n---\n{}", r.text, again.text);
+}
+
+/// ⟨TLS-401⟩ 4. A phase whose key cannot be written runs ("no ctx"), the others
+/// still skip. On master it skipped on the key held in memory: no wrong skip
+/// (the key was right), a missing refusal. Proof: red on master's script (the
+/// message); the write check dropped -> red.
+#[test]
+fn failed_key_write_runs_the_phase() {
+    let fx = Fx::new();
+    fx.record();
+    plant_dir_in_pass(&fx, "lsp.key");
+    let r = fx.skip(&[]);
+    assert_eq!(r.skipped().len(), 5, "{}", r.text);
+    assert!(!r.skipped().contains(&"lsp".to_string()), "{}", r.text);
+    assert_eq!(
+        r.why("lsp").as_deref(),
+        Some("no ctx: cannot make or write the phase key"),
+        "{}",
+        r.text
+    );
+}
+
+/// ⟨TLS-401⟩ 4b (sol r1). A phase key that is no whole sha256 gives every phase
+/// no ctx: a stub `sha256sum` prints a short digest for the key's own input (the
+/// parts text, which starts `in=`; the report-only inputs key's text starts so
+/// too, and gets the same short digest, which only that report sees). Every
+/// other hash stays real. Proof: the 64-hex check dropped -> red (the phases run
+/// on a plain miss instead).
+#[test]
+fn malformed_key_runs_every_phase() {
+    let fx = Fx::new();
+    fx.record();
+    let bin = fx.root.join("stub/bin");
+    let real_sum = real("sha256sum", &bin);
+    exe(
+        &bin.join("sha256sum"),
+        &format!(
+            "#!/bin/sh\n[ $# -eq 0 ] || exec '{s}' \"$@\"\n\
+             t=$(mktemp) || exit 1\ncat >\"$t\"\n\
+             if [ \"$(head -c 3 \"$t\")\" = in= ]; then echo 'abc  -'; rc=0;\n\
+             else '{s}' <\"$t\"; rc=$?; fi\nrm -f \"$t\"\nexit $rc\n",
+            s = real_sum.display()
+        ),
+    );
+    let r = fx.skip(&[]);
+    assert!(r.skipped().is_empty(), "{}", r.text);
+    for p in PHASES {
+        assert_eq!(
+            r.why(p).as_deref(),
+            Some("no ctx: cannot make or write the phase key"),
+            "{p}: {}",
+            r.text
+        );
+    }
+}
+
+/// The `.skipped` entries of every run folder of `fx`, as a shell glob.
+fn skip_files_glob(fx: &Fx) -> String {
+    format!("'{}'/target/cdo-gate-logs/*/*.skipped", fx.repo().display())
+}
+
+/// ⟨TLS-401⟩ 6. A sequential moved run whose `.skipped` files are gone (a write
+/// that left no entry) still FAILs: the live verdict knows its skips from memory
+/// (`pass_skipped`). lib_cdo runs last; it moves a tracked file and removes the
+/// five earlier skips' files. The run FAILs anyway (a phase with no skip file is
+/// "no test ran"); this pins its reason. Proof: `((pass_skipped)) ||` dropped
+/// from the verdict -> red (the "inputs moved" line is missing).
+#[test]
+fn lost_skip_files_still_fail_a_moved_run() {
+    let fx = Fx::new();
+    fx.record();
+    fx.set_exe("lib", "stub lib v2\n");
+    let act = format!(
+        "echo z >> '{}'; rm -f {}",
+        fx.repo().join("src/x.rs").display(),
+        skip_files_glob(&fx)
+    );
+    let r = fx.gate(
+        &["--skip-proven"],
+        &[("STUB_ON", "--exact"), ("STUB_DO", &act)],
+    );
+    let skips = r.text.lines().filter(|l| l.contains("] skipped:")).count();
+    assert_eq!(skips, 5, "precondition, five skipped: {}", r.text);
+    assert!(!r.text.contains("layout: parallel"), "{}", r.text);
+    let left = std::fs::read_dir(r.logs())
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".skipped")
+        })
+        .count();
+    assert_eq!(left, 0, "precondition, no skip file left: {}", r.text);
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    assert!(r.text.contains(MOVED), "{}", r.text);
+}
+
+/// ⟨TLS-401⟩ 7. In the parallel layout lane 2 runs in a background subshell, so
+/// its skips reach the verdict only as `.skipped` entries; an EMPTY one (a write
+/// that failed part way) still counts. The output phases run (a new `cli`) in the
+/// main shell, lane 2 skips three phases, and lib_cdo, last in lane 2, moves a
+/// tracked file and empties those three files. The run FAILs anyway (an empty
+/// skip file is "no test ran"); this pins its reason. Proof: the file side
+/// narrowed to non-empty files -> red (the "inputs moved" line is missing).
+#[test]
+fn empty_lane2_skip_files_still_fail_a_moved_run() {
+    let fx = Fx::new();
+    fx.record();
+    fx.set_exe("lib", "stub lib v2\n");
+    fx.set_exe("cli", "stub cli v2\n");
+    let mem = fx.root.join("mem");
+    write(&mem.join("meminfo"), "MemAvailable: 30720000 kB\n");
+    write(&mem.join("memory.max"), "max\n");
+    write(&mem.join("memory.events"), "oom_kill 0\n");
+    let act = format!(
+        "echo z >> '{}'; for f in {}; do : > \"$f\"; done",
+        fx.repo().join("src/x.rs").display(),
+        skip_files_glob(&fx)
+    );
+    let r = fx.gate(
+        &["--skip-proven"],
+        &[
+            ("STUB_ON", "--exact"),
+            ("STUB_DO", &act),
+            ("CDO_GATE_LAYOUT", "parallel"),
+            ("CDO_GATE_MEMINFO", mem.join("meminfo").to_str().unwrap()),
+            ("CDO_GATE_CGROUP", mem.to_str().unwrap()),
+            ("CDO_GATE_LANE2_CPUS", "0"),
+        ],
+    );
+    assert!(
+        r.text.contains("layout: parallel: "),
+        "precondition: {}",
+        r.text
+    );
+    let skips: Vec<&str> = r
+        .text
+        .lines()
+        .filter(|l| l.contains("] skipped:"))
+        .collect();
+    assert_eq!(
+        skips.len(),
+        3,
+        "precondition, lane 2 skipped three: {}",
+        r.text
+    );
+    assert!(
+        skips.iter().all(|l| !l.contains("[output_cdo")),
+        "precondition, the main shell skipped nothing: {}",
+        r.text
+    );
+    for p in ["program_resolve_harness", "lsp", "l4_summary_differential"] {
+        let f = r.logs().join(format!("{p}.skipped"));
+        assert_eq!(
+            std::fs::metadata(&f).map(|m| m.len()).ok(),
+            Some(0),
+            "{p}: {}",
+            r.text
+        );
+    }
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    assert!(r.text.contains(MOVED), "{}", r.text);
+}
+
+/// ⟨TLS-401⟩ 5. An old run folder (its moved answer in `inputs-moved`, no
+/// `pass/recheck`) still replays as a FAIL. Proof: the replay's `inputs-moved`
+/// read dropped -> red.
+#[test]
+fn old_run_folder_replays_its_moved_verdict() {
+    let fx = Fx::new();
+    fx.record();
+    let r = moved_skip_run(&fx);
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    let logs = r.logs();
+    std::fs::remove_file(logs.join("pass/recheck")).unwrap();
+    let _ = std::fs::remove_file(logs.join("inputs-moved"));
+    write(
+        &logs.join("inputs-moved"),
+        "tracked files were modified: src/x.rs\n",
+    );
+    let old = replay(&fx, &logs);
+    assert_eq!(old.code, Some(1), "{}", old.text);
+    assert!(old.text.contains(MOVED), "{}", old.text);
+}
+
+/// ⟨TLS-401⟩ 9 (sol r2 P1-a). A moved run's stored answer that is a readable
+/// file but whose read fails (an EIO; here a stub `head` that fails on that path
+/// only) replays as a FAIL, not as "nothing moved". Proof: the read's status
+/// check dropped -> red (a PASS).
+#[test]
+fn failed_replay_read_still_fails() {
+    let fx = Fx::new();
+    fx.record();
+    let r = moved_skip_run(&fx);
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    let dir = fx.root.join("replay-bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let real_head = real("head", &dir);
+    exe(
+        &dir.join("head"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *'/pass/recheck') exit 1 ;; esac\nexec '{}' \"$@\"\n",
+            real_head.display()
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = crate::clean_env::command("bash")
+        .arg(fx.repo().join("scripts/cdo-gate"))
+        .arg(format!("--summary={}", r.logs().display()))
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("cannot be read"), "{text}");
+}
+
+/// A stub `git` that, on the `nth` checkout clean check (counted from now in
+/// the returned file), kills the subshell running `pass_repo_clean` before it
+/// prints: its `$(…)` then ends with no output and a nonzero status.
+fn kill_clean_check(fx: &Fx, nth: u32) -> PathBuf {
+    let bin = fx.root.join("stub/bin");
+    let real_git = real("git", &bin);
+    let count = fx.root.join("clean-checks");
+    exe(
+        &bin.join("git"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *'status --porcelain --ignored --untracked-files=all -- :/'*)\n\
+             echo x >> '{c}'\n\
+             if [ \"$(wc -l < '{c}')\" -eq {nth} ]; then kill -9 $PPID; exit 1; fi ;;\nesac\n\
+             exec '{g}' \"$@\"\n",
+            c = count.display(),
+            g = real_git.display()
+        ),
+    );
+    count
+}
+
+/// ⟨TLS-401⟩ 11. The START's clean check killed before it prints is no clean
+/// tree either: the run skips nothing and records nothing. Before, it read as
+/// clean, so a checkout with a stray file could skip in this run alone. Proof:
+/// the status check on pass_prepare's `why=$(pass_repo_clean)` dropped -> red.
+#[test]
+fn killed_start_clean_check_skips_nothing() {
+    let fx = Fx::new();
+    fx.record();
+    kill_clean_check(&fx, 1);
+    refuses_under_fault(&fx, &[], "the clean check did not finish");
+}
+
+/// ⟨TLS-401⟩ 10 (sol r2 P1-c). The end's clean check killed before it prints
+/// (here a stub `git` kills its caller's subshell on the second clean check) is
+/// no clean tree: a run that skipped FAILs. Before, the empty answer read as
+/// clean and, nothing else having moved, the run PASSed. Proof: the status
+/// check on `why=$(pass_repo_clean)` dropped -> red (a PASS).
+#[test]
+fn killed_end_clean_check_fails_a_skip() {
+    let fx = Fx::new();
+    fx.record();
+    let count = kill_clean_check(&fx, 2);
+    let r = fx.gate(&["--skip-proven"], &[]);
+    assert_eq!(
+        r.skipped().len(),
+        6,
+        "precondition, all skipped: {}",
+        r.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(&count).unwrap().lines().count(),
+        2,
+        "precondition, two clean checks: {}",
+        r.text
+    );
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    assert!(r.text.contains(MOVED), "{}", r.text);
+    assert!(
+        r.text.contains("the clean check at the end did not finish"),
+        "{}",
+        r.text
+    );
+}
+
+/// ⟨TLS-401⟩ 8 (sol r1 P1-b). A moved run's folder, archived under a path with
+/// `[x]` in it, still replays as a FAIL: the skip entries are found by name, not
+/// by a glob that reads `[x]` as a pattern. Proof: pass_skipped_file put back to
+/// `compgen -G "$logs/*.skipped"` -> red (a PASS).
+#[test]
+fn moved_run_replays_from_a_bracketed_folder() {
+    let fx = Fx::new();
+    fx.record();
+    let r = moved_skip_run(&fx);
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    let archive = fx.root.join("a[x]b");
+    std::fs::create_dir_all(&archive).unwrap();
+    let copy = archive.join("run");
+    let cp = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(r.logs())
+        .arg(&copy)
+        .status()
+        .unwrap();
+    assert!(cp.success());
+    let again = replay(&fx, &copy);
+    assert_eq!(again.code, Some(1), "{}", again.text);
+    assert!(again.text.contains(MOVED), "{}", again.text);
+}
+
+/// ⟨TLS-402⟩ A stub mkdir that, as each run folder's `pass` is made, makes each
+/// `pass/<name>` a symlink to `target`: every write to it "succeeds", and what
+/// reads back is the target's.
+fn plant_link_in_pass(fx: &Fx, names: &[&str], target: &str) {
+    let bin = fx.root.join("stub/bin");
+    let mkdir = real("mkdir", &bin);
+    let links: String = names
+        .iter()
+        // Once: the report's later `mkdir -p` of the same folder must still succeed.
+        .map(|n| format!(" [ -L \"$2/{n}\" ] || ln -s '{target}' \"$2/{n}\";"))
+        .collect();
+    exe(
+        &bin.join("mkdir"),
+        &format!(
+            "#!/bin/sh\n'{m}' \"$@\" || exit\n\
+             if [ \"$1\" = -p ] && [ $# -eq 2 ]; then\n\
+             case \"$2\" in */cdo-gate-logs/*/pass){links} ;; esac; fi\n",
+            m = mkdir.display()
+        ),
+    );
+}
+
+/// ⟨TLS-402⟩ 1. A context file whose writes are lost (here `ctx` and the end's
+/// `ctx.end` are symlinks to /dev/null in every run: every write succeeds, each
+/// reads empty) records nothing. On master both copies read empty, the end
+/// recheck saw them as equal, and the run recorded under a key with no context:
+/// a later run with the same fault and a changed context input would skip.
+/// Proof: red on master's script; the read-back dropped -> red.
+#[test]
+fn lost_context_write_records_nothing() {
+    let fx = Fx::new();
+    plant_link_in_pass(&fx, &["ctx", "ctx.end"], "/dev/null");
+    let r = fx.gate(&[], &[]);
+    assert!(fx.records().is_empty(), "recorded: {}", r.text);
+    assert!(
+        r.text
+            .contains("the context file does not read back as written"),
+        "{}",
+        r.text
+    );
+}
+
+/// ⟨TLS-402⟩ 2. A grammar symlink list that reads short (here a symlink to
+/// /dev/null) is refused, so a committed symlink that points outside the clone
+/// is not missed. On master the empty list read as "no symlink" and the run
+/// recorded. Proof: red on master's script; the end-marker check dropped -> red.
+#[test]
+fn lost_grammar_link_list_records_nothing() {
+    let fx = Fx::new();
+    let g = fx.grammar();
+    std::os::unix::fs::symlink(fx.root.join("cdo"), g.join("out")).unwrap();
+    commit(&g, "an outside link");
+    plant_link_in_pass(&fx, &["grammar-links"], "/dev/null");
+    let r = fx.gate(&[], &[]);
+    assert!(fx.records().is_empty(), "recorded: {}", r.text);
+    assert!(
+        r.text
+            .contains("cannot read the grammar clone's symlink list"),
+        "{}",
+        r.text
+    );
+}
+
+/// ⟨TLS-402⟩ 2b (sol r1). A lost write of pass_grep's temp file (a stub
+/// `mktemp` gives a link to /dev/null for the log folder's temp files) is no
+/// "no match": the checks it serves refuse, and nothing records. Without the
+/// read-back the empty file read as "nothing flagged". Proof: pass_grep's `cmp`
+/// dropped -> red (it records).
+#[test]
+fn lost_grep_temp_write_records_nothing() {
+    let fx = Fx::new();
+    let bin = fx.root.join("stub/bin");
+    let real_mktemp = real("mktemp", &bin);
+    exe(
+        &bin.join("mktemp"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in */cdo-gate-logs/*/grep.XXXXXX)\n\
+             t=$('{m}' \"$@\") || exit; rm -f \"$t\"; ln -s /dev/null \"$t\" && echo \"$t\"; exit ;;\n\
+             esac\nexec '{m}' \"$@\"\n",
+            m = real_mktemp.display()
+        ),
+    );
+    let r = fx.gate(&[], &[]);
+    assert!(fx.records().is_empty(), "recorded: {}", r.text);
+    assert!(
+        r.text
+            .contains("no pass record can be written: the checkout: cannot check for submodules"),
+        "{}",
+        r.text
+    );
+}
+
+/// ⟨TLS-402⟩ 2c (sol r2). pass_grep's temp file changed AFTER it was written
+/// whole, just before grep reads it (a stub `grep` empties a log-folder temp
+/// file, then runs): the compare after the read sees it, so it is no "no match".
+/// A compare before grep passed, and the empty file read as "nothing flagged".
+/// Proof: the cmp moved before the grep -> red (it records).
+#[test]
+fn changed_grep_temp_records_nothing() {
+    let fx = Fx::new();
+    let bin = fx.root.join("stub/bin");
+    let real_grep = real("grep", &bin);
+    exe(
+        &bin.join("grep"),
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\n\
+             case \"$last\" in */cdo-gate-logs/*/grep.*) : > \"$last\" ;; esac\n\
+             exec '{g}' \"$@\"\n",
+            g = real_grep.display()
+        ),
+    );
+    let r = fx.gate(&[], &[]);
+    assert!(fx.records().is_empty(), "recorded: {}", r.text);
+    assert!(
+        r.text
+            .contains("no pass record can be written: the checkout: cannot check for submodules"),
+        "{}",
+        r.text
+    );
+}
+
+/// A `TMPDIR` inside the fixture's CDO workspace (an empty folder: git status
+/// does not show it).
+fn tmpdir_in_workspace(fx: &Fx) -> String {
+    let t = fx.cdo().join("Cloud/tmp");
+    std::fs::create_dir_all(&t).unwrap();
+    t.display().to_string()
+}
+
+/// ⟨TLS-402⟩ 3. A `TMPDIR` inside the CDO workspace no longer stops a clean
+/// run from recording: the gate's own temp files go in its run folder. On
+/// master they moved the workspace's ctime, so the walk refused. Red on master's
+/// script (no record); the guard is the move itself.
+#[test]
+fn tmpdir_in_workspace_still_records() {
+    let fx = Fx::new();
+    let t = tmpdir_in_workspace(&fx);
+    let r = fx.gate(&[], &[("TMPDIR", &t)]);
+    assert!(r.text.contains(": 6 phase(s)"), "{}", r.text);
+    assert_eq!(fx.records().len(), 6, "{}", r.text);
+}
+
+/// ⟨TLS-402⟩ 4. The other side of 3: with that `TMPDIR`, a real change in the
+/// workspace during the run (a tracked file touched: same content, so only its
+/// ctime tells) still voids the record. Proof: the walk's workspace root
+/// dropped -> red (it records).
+#[test]
+fn tmpdir_in_workspace_edit_still_voids() {
+    let fx = Fx::new();
+    let t = tmpdir_in_workspace(&fx);
+    let act = format!("touch '{}'", fx.cdo().join("Cloud/x.al").display());
+    let r = fx.gate(
+        &[],
+        &[("TMPDIR", &t), ("STUB_ON", "--exact"), ("STUB_DO", &act)],
+    );
+    assert!(fx.records().is_empty(), "recorded: {}", r.text);
+    assert!(
+        r.text.contains("ctime walk: ") && r.text.contains("Cloud/x.al changed during the run"),
+        "{}",
+        r.text
+    );
 }
 
 /// Section 10: the command is keyed at the phase's start, without the layout: a
@@ -2703,12 +3704,18 @@ fn pass_records_wait_for_the_records_lock() {
     write(&stale, "time=2000-01-01T00:00:00Z tree=x\nend\n");
     let lock = fx.pass().join("records.lock");
     // `-o`: flock alone holds it (sleep inherits no descriptor), so killing it frees it.
-    let mut hold = std::process::Command::new("flock")
-        .arg("-o")
-        .arg(&lock)
-        .args(["sleep", "120"])
+    // ⟨TLS-399⟩ Its own group, killed whole on drop: a kill of flock alone left the
+    // sleep holding the test's output, and nextest reported the test as leaky.
+    let hold = crate::cdo_slot::Reap(
+        crate::cdo_slot::owned(
+            std::process::Command::new("flock")
+                .arg("-o")
+                .arg(&lock)
+                .args(["sleep", "120"]),
+        )
         .spawn()
-        .unwrap();
+        .unwrap(),
+    );
     // Taken before the gate starts (flock creates the file once it holds it).
     let t = std::time::Instant::now();
     while !lock.exists() && t.elapsed().as_secs() < 10 {
@@ -2716,8 +3723,7 @@ fn pass_records_wait_for_the_records_lock() {
     }
     std::thread::sleep(std::time::Duration::from_millis(200));
     let r = fx.gate(&["--only", "lsp"], &[]);
-    let _ = hold.kill();
-    let _ = hold.wait();
+    drop(hold);
     let r = r.ok();
     assert!(r.text.contains("records.lock was not taken"), "{}", r.text);
     assert_eq!(

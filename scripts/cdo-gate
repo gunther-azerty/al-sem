@@ -96,7 +96,7 @@
 # listing and context again, and a ctime walk of the CDO workspace and the
 # grammar clone), and no refused environment name is set. A run that skipped
 # a phase checks the same at its end and FAILS when anything moved
-# (`inputs-moved`). Each run's output phases use their own empty IR cache
+# (`pass/recheck`; before TLS-401 `inputs-moved`). Each run's output phases use their own empty IR cache
 # folder (`<logs>/ir`, deleted at the end). Accepted risks (owner,
 # 2026-12-04): the host is not keyed (image, tools, caches, the content of
 # git's config files), and a CDO test reading an inert file through a path no
@@ -612,6 +612,9 @@ changed_paths() {
 # keeps the phase.
 speed_skip_reason() {
     local list
+    # $TMPDIR, not the log folder (TLS-402 sol r2): a read fault of this list
+    # skips the speed phase, so it stays where master had it; its false refusal
+    # under a $TMPDIR in a walked folder is TLS-405.
     list=$(mktemp) || return 0
     if changed_paths >"$list" && [[ -s "$list" ]] && ! product_paths '' <"$list" >/dev/null; then
         echo "diff touches no product code"
@@ -634,8 +637,19 @@ speed_skip_reason() {
 # file through a path no literal names (gate-inert guards the literals).
 # ---------------------------------------------------------------------------
 skip_proven=0
+# ⟨TLS-402⟩ The run's log folder, empty until it is made (pass_grep reads it):
+# never a value from the caller's environment.
+logs=""
 # Why this run can neither skip nor record (empty: it can).
 pass_off=""
+# ⟨TLS-401⟩ The end recheck's answer (empty: nothing moved), and why it could not
+# be stored.
+pass_moved=""
+pass_moved_unstored=""
+# ⟨TLS-401⟩ 1 once a phase of this shell was skipped as proven (held here, not only
+# in its file). The parallel layout's lane 2 runs in a background subshell, whose
+# skips only its `.skipped` files show, so the verdict reads both.
+pass_skipped=0
 # The reason a pass_* helper failed (they set it and return 1).
 pass_fail=""
 # Section 2's table: the scripts a test phase runs, keyed by content for it.
@@ -684,13 +698,14 @@ pass_env_class() {
         echo other
     fi
 }
-pass_env_values() {
+pass_env_values() { # <the set LC_*/CLICOLOR* names>...
     local v
-    for v in "${pass_keyed_env[@]}" $(compgen -e | grep -E '^(LC_|CLICOLOR)' | sort); do
+    for v in "${pass_keyed_env[@]}" "$@"; do
+        # ⟨TLS-402⟩ Each line checked: a failed one would leave the list short.
         if [[ -n "${!v+set}" ]]; then
-            printf 'env %s=%q\n' "$v" "${!v}"
+            printf 'env %s=%q\n' "$v" "${!v}" || return 1
         else
-            printf 'env %s unset\n' "$v"
+            printf 'env %s unset\n' "$v" || return 1
         fi
     done
 }
@@ -728,13 +743,40 @@ pass_grammar_dir() {
 # (sol code review r1: such a file can differ from HEAD and still read clean).
 # A submodule (gitlink, mode 160000) is refused too: neither this check nor
 # the clean checks look inside it (sol code review r2). None has one today.
+# ⟨TLS-398⟩ `<grep args>... <text>`: grep over <text> as `grep <args> <<<"<text>"` reads
+# it, with grep's status: 0 a match, 1 none, 2 no answer. A here-string bash cannot
+# make (a full temp folder) is a failed redirection, status 1, which reads as "none"; so the
+# text goes to a temp file first, and any failure there is 2.
+pass_grep() {
+    local t rc
+    # ⟨TLS-402⟩ In this run's own log folder (under the checkout's target/, which
+    # the ctime walk does not visit; made before the run's stamp): one in a
+    # $TMPDIR inside the CDO workspace or the grammar clone moved a walked
+    # folder's ctime, a false refusal. Before the log folder exists (`logs` is
+    # empty until then), $TMPDIR as before.
+    if [[ -n "${logs:-}" && -d "$logs" ]]; then
+        t=$(mktemp "$logs/grep.XXXXXX") || return 2
+    else
+        t=$(mktemp) || return 2
+    fi
+    printf '%s\n' "${!#}" >"$t" || { rm -f "$t"; return 2; }
+    grep "${@:1:$#-1}" "$t"
+    rc=$?
+    # ⟨TLS-402⟩ Compared after grep read it: a write lost, or the file changed
+    # before or during the read, would read as "no match".
+    cmp -s -- "$t" <(printf '%s\n' "${!#}") || rc=2
+    rm -f "$t"
+    return "$rc"
+}
 pass_flagged() {
     local out f
     out=$(git -C "$1" ls-files -s) || { echo "git ls-files failed"; return; }
-    f=$(grep -m 1 '^160000 ' <<<"$out" || true)
+    f=$(pass_grep -m 1 '^160000 ' "$out")
+    (($? <= 1)) || { echo "cannot check for submodules"; return; }
     [[ -z "$f" ]] || { echo "a submodule, whose files no check here reads: ${f#*$'\t'}"; return; }
     out=$(git -C "$1" ls-files -v) || { echo "git ls-files failed"; return; }
-    f=$(grep -m 1 -v '^H ' <<<"$out" || true)
+    f=$(pass_grep -m 1 -v '^H ' "$out")
+    (($? <= 1)) || { echo "cannot check for files git does not compare"; return; }
     [[ -z "$f" ]] || echo "a tracked file git does not compare (assume-unchanged or skip-worktree): $f"
 }
 pass_repo_clean() {
@@ -747,11 +789,15 @@ pass_repo_clean() {
     f=$(pass_flagged "$repo")
     [[ -z "$f" ]] || echo "the checkout: $f"
 }
-pass_file_line() { # <label> <file>: its sha256, or none
+pass_file_line() { # <label> <file>: appends its sha256, or none, to pass_ctx_text
+    local h
     if [[ -e "$2" ]]; then
-        echo "$1 $2 $(pass_sha 2>/dev/null <"$2" || echo unreadable)"
+        # ⟨TLS-398⟩ An unreadable file keeps its line, and pass_ctx refuses
+        # (pass_ctx_err): "unreadable" was a value two faulted runs shared.
+        h=$(pass_sha 2>/dev/null <"$2") || { h=unreadable; pass_ctx_err="cannot hash $2"; }
+        pass_ctx_text+="$1 $2 $h"$'\n'
     else
-        echo "$1 $2 none"
+        pass_ctx_text+="$1 $2 none"$'\n'
     fi
 }
 # `<out>`: every executable the cdo build gives, `<role> <path> <sha256>`,
@@ -777,12 +823,12 @@ pass_listing() {
             { pass_fail="cannot read the executable $path"; return 1; }
         lines+="$role $path $h"$'\n'
     done <<<"$roles"
-    printf '%s' "$lines" | LC_ALL=C sort >"$1"
+    printf '%s' "$lines" | LC_ALL=C sort >"$1" || { pass_fail="cannot write the cargo listing to $1"; return 1; }
 }
 # `<out>`: the context every phase shares (section 4). Sets pass_grammar and
 # pass_ws_top, the ctime walk's roots.
 pass_ctx() {
-    local g top w st f n head rustc_id cc_id d apps phys
+    local g top w st f n head rustc_id cc_id d apps phys ws_head lc fs_logs fs_d
     g=$(pass_grammar_dir) || { pass_fail="the grammar clone is not found"; return 1; }
     [[ "$(git -C "$g" rev-parse --show-toplevel 2>/dev/null)" == "$g" ]] ||
         { pass_fail="the grammar clone $g is not a git checkout of its own"; return 1; }
@@ -790,15 +836,24 @@ pass_ctx() {
     st=$(git -C "$g" status --porcelain --ignored --untracked-files=all) ||
         { pass_fail="git status failed in the grammar clone"; return 1; }
     # Python bytecode is no grammar input (the shared clone's tools/ leave it).
-    st=$(grep -vE '^.. "?(.*/)?__pycache__/' <<<"$st" || true)
+    st=$(pass_grep -vE '^.. "?(.*/)?__pycache__/' "$st")
+    (($? <= 1)) || { pass_fail="cannot filter the grammar clone's status"; return 1; }
     [[ -z "$st" ]] || { pass_fail="the grammar clone is not clean (ignored files included): $(head -n 1 <<<"$st")"; return 1; }
     f=$(pass_flagged "$g")
     [[ -z "$f" ]] || { pass_fail="the grammar clone: $f"; return 1; }
+    # ⟨TLS-398⟩ find's own status: a failed scan would read as "no symlink".
+    # ⟨TLS-402⟩ The list ends with an `end` entry (find prints absolute paths, so
+    # no path is `end`) the loop must reach: a read error looks like the list's end.
+    { find -P "$g" -path "$g/.git" -prune -o -type l -print0 && printf 'end\0'; } >"$logs/pass/grammar-links" ||
+        { pass_fail="cannot scan the grammar clone for symlinks"; return 1; }
+    local links_end=""
     while IFS= read -r -d '' f; do
+        [[ "$f" != end ]] || { links_end=1; break; }
         n=$(realpath -m -- "$f")
         [[ "$n" == "$g" || "$n" == "$g"/* ]] ||
             { pass_fail="a symlink in the grammar clone points outside it: ${f#"$g"/}"; return 1; }
-    done < <(find -P "$g" -path "$g/.git" -prune -o -type l -print0)
+    done <"$logs/pass/grammar-links" && [[ -n "$links_end" ]] ||
+        { pass_fail="cannot read the grammar clone's symlink list"; return 1; }
     w=$(realpath -e -- "$CDO_WS" 2>/dev/null) || { pass_fail="the CDO workspace is not found"; return 1; }
     # The phases get CDO_WS as given, the key describes its real path: a path
     # through a symlink could make the loader read another ancestor
@@ -812,19 +867,26 @@ pass_ctx() {
     # the hashes below cover them (every `.app` under the top, so every
     # ancestor `.alpackages` the loader reads up to the git boundary). A
     # tracked change or any other file there is not clean (sol code review r1).
-    st=$(grep -vE '^!! "?(.*/)?\.alpackages/([^/"]*/)*[^/"]*\.app"?$' <<<"$st" || true)
+    st=$(pass_grep -vE '^!! "?(.*/)?\.alpackages/([^/"]*/)*[^/"]*\.app"?$' "$st")
+    (($? <= 1)) || { pass_fail="cannot filter the CDO workspace's status"; return 1; }
     [[ -z "$st" ]] || {
         pass_fail="the CDO workspace is not clean (ignored files other than .alpackages/ .app files included): $(head -n 1 <<<"$st")"
         return 1
     }
     f=$(pass_flagged "$top")
     [[ -z "$f" ]] || { pass_fail="the CDO workspace: $f"; return 1; }
-    f=$(find -P "$top" -path "$top/.git" -prune -o -type l -print -quit 2>/dev/null)
+    f=$(find -P "$top" -path "$top/.git" -prune -o -type l -print -quit 2>/dev/null) ||
+        { pass_fail="cannot scan the CDO workspace for symlinks"; return 1; }
     [[ -z "$f" ]] || { pass_fail="a symlink in the CDO workspace: ${f#"$top"/}"; return 1; }
     # The ctime walk compares ctimes across the stamp's and the roots' file
     # systems: they must be of one type (Fable r6 P3-2).
+    # ⟨TLS-398⟩ Each type read on its own: two failed reads were two equal empty strings.
+    fs_logs=$(stat -f -c %T "$logs/pass" 2>/dev/null) && [[ -n "$fs_logs" ]] ||
+        { pass_fail="cannot read the file system type of $logs"; return 1; }
     for d in "$top" "$g"; do
-        [[ "$(stat -f -c %T "$logs/pass" 2>/dev/null)" == "$(stat -f -c %T "$d" 2>/dev/null)" ]] ||
+        fs_d=$(stat -f -c %T "$d" 2>/dev/null) && [[ -n "$fs_d" ]] ||
+            { pass_fail="cannot read the file system type of $d"; return 1; }
+        [[ "$fs_logs" == "$fs_d" ]] ||
             { pass_fail="$d is on another file system type than $logs"; return 1; }
     done
     rustc_id=$(cd "$repo" && rustc -vV 2>/dev/null | sed -n 's/^commit-hash: //p')
@@ -834,37 +896,50 @@ pass_ctx() {
     phys=$(cd "$repo" && pwd -P) || { pass_fail="cannot find the checkout's physical path"; return 1; }
     apps=$(cd "$top" && find -P . -path ./.git -prune -o -type f -name '*.app' -print0 |
         LC_ALL=C sort -z | xargs -0 -r sha256sum) || { pass_fail="cannot hash the CDO workspace's .app files"; return 1; }
-    {
-        echo "grammar $g $head"
-        echo "rustc $rustc_id"
-        echo "cc $cc_id"
-        d=$repo
+    # ⟨TLS-398⟩ Each read before the write, checked: a failure inside the block
+    # below would only leave its line short.
+    ws_head=$(git -C "$top" rev-parse HEAD 2>/dev/null) || { pass_fail="no commit in the CDO workspace"; return 1; }
+    lc=$(compgen -e) || { pass_fail="cannot list the environment"; return 1; }
+    lc=$(pass_grep -E '^(LC_|CLICOLOR)' "$lc" | sort)
+    (($? <= 1)) || { pass_fail="cannot list the LC_* and CLICOLOR* names"; return 1; }
+    # ⟨TLS-402⟩ The text is built in memory (pass_file_line appends to it, and
+    # its pass_ctx_err stays in this shell), written once, then read back: a
+    # grouped write was judged by its last command only, so an earlier lost
+    # line left the file short and it still read as written.
+    local env_lines pass_ctx_text # seen by pass_file_line (bash's dynamic scope)
+    pass_ctx_err= pass_ctx_text="grammar $g $head"$'\n'"rustc $rustc_id"$'\n'"cc $cc_id"$'\n'
+    d=$repo
+    while :; do
+        pass_file_line cargo-config "$d/.cargo/config"
+        pass_file_line cargo-config "$d/.cargo/config.toml"
+        [[ "$d" != / ]] || break
+        d=$(dirname "$d")
+    done
+    # cargo looks up its configs from the physical folder it runs in, so a
+    # checkout reached through a symlink has a second set of parents.
+    if [[ "$phys" != "$repo" ]]; then
+        d=$phys
         while :; do
-            pass_file_line cargo-config "$d/.cargo/config"
-            pass_file_line cargo-config "$d/.cargo/config.toml"
+            pass_file_line cargo-config-phys "$d/.cargo/config"
+            pass_file_line cargo-config-phys "$d/.cargo/config.toml"
             [[ "$d" != / ]] || break
             d=$(dirname "$d")
         done
-        # cargo looks up its configs from the physical folder it runs in, so a
-        # checkout reached through a symlink has a second set of parents.
-        if [[ "$phys" != "$repo" ]]; then
-            d=$phys
-            while :; do
-                pass_file_line cargo-config-phys "$d/.cargo/config"
-                pass_file_line cargo-config-phys "$d/.cargo/config.toml"
-                [[ "$d" != / ]] || break
-                d=$(dirname "$d")
-            done
-        fi
-        d=${CARGO_HOME:-${HOME:-}/.cargo}
-        pass_file_line cargo-home "$d/config"
-        pass_file_line cargo-home "$d/config.toml"
-        pass_file_line al-sem-config "${HOME:-}/.al-sem/config.json"
-        pass_file_line al-sem-config "${HOME:-}/.al-call-hierarchy/config.json"
-        echo "workspace $w $top $(git -C "$top" rev-parse HEAD 2>/dev/null)"
-        [[ -z "$apps" ]] || sed 's/^/app /' <<<"$apps"
-        pass_env_values
-    } >"$1"
+    fi
+    d=${CARGO_HOME:-${HOME:-}/.cargo}
+    pass_file_line cargo-home "$d/config"
+    pass_file_line cargo-home "$d/config.toml"
+    pass_file_line al-sem-config "${HOME:-}/.al-sem/config.json"
+    pass_file_line al-sem-config "${HOME:-}/.al-call-hierarchy/config.json"
+    pass_ctx_text+="workspace $w $top $ws_head"$'\n'
+    [[ -z "$apps" ]] || pass_ctx_text+="app ${apps//$'\n'/$'\n'app }"$'\n'
+    # shellcheck disable=SC2086 # names, one a line: split on purpose
+    env_lines=$(pass_env_values $lc) || { pass_fail="cannot list the keyed environment"; return 1; }
+    pass_ctx_text+=${env_lines:+$env_lines$'\n'}
+    printf '%s' "$pass_ctx_text" >"$1" || { pass_fail="cannot write the context file"; return 1; }
+    cmp -s -- "$1" <(printf '%s' "$pass_ctx_text") ||
+        { pass_fail="the context file does not read back as written"; return 1; }
+    [[ -z "$pass_ctx_err" ]] || { pass_fail=$pass_ctx_err; return 1; }
     pass_grammar=$g
     pass_ws_top=$top
 }
@@ -898,7 +973,9 @@ pass_keyed_paths() {
 # `<phase>`: in_P (section 2), or why there is none (status 1).
 pass_in() {
     local keep out rc=0
-    keep=" $(pass_keyed_scripts "$1" | paste -sd ' ' -) "
+    # ⟨TLS-397⟩ A failed list would key the scripts by name only, not by content.
+    keep=$(pass_keyed_scripts "$1" | paste -sd ' ' -) || { echo "the keyed script list failed"; return 1; }
+    keep=" $keep "
     out=$(git -C "$repo" ls-tree -r --full-tree HEAD | awk -v keep="$keep" "$pass_inert_awk"'
         {
             tab = index($0, "\t"); path = substr($0, tab + 1)
@@ -921,8 +998,13 @@ pass_parts() {
     local role
     role=$(pass_test_role "$1")
     grep -q "^$role " "$logs/pass/bins" || { pass_fail="no $role executable in the cargo listing"; return 1; }
-    echo "in=$(cat "$logs/pass/in.$1")"
-    echo "ctx=$({ cat "$logs/pass/ctx"; echo "cmd $2"; } | pass_sha)"
+    # ⟨TLS-398⟩ Checked reads: a failed one would key the phase without the tree or
+    # the context.
+    local in ctx
+    in=$(cat "$logs/pass/in.$1") || { pass_fail="cannot read the tree key"; return 1; }
+    ctx=$({ cat "$logs/pass/ctx" && echo "cmd $2"; } | pass_sha) || { pass_fail="cannot hash the context"; return 1; }
+    echo "in=$in"
+    echo "ctx=$ctx"
     grep -E "^(bin:[^ ]+|$role) " "$logs/pass/bins"
 }
 # The effective command (section 6): the phase's argv without the lane-2
@@ -1472,7 +1554,7 @@ pass_report_end() {
     for name in "$@"; do
         [[ -e "$logs/pass/$name.reported" ]] || pass_report_phase "$name"
     done
-    [[ -s "$logs/pass/recheck" ]] && moved=true || moved=false
+    [[ -n "$pass_moved" ]] && moved=true || moved=false
     pass_report_ready && pass_report_line "$(pass_report_base | jq -c --arg run_rc "$run_rc" --argjson moved "$moved" \
         --arg phases "$*" '{event: "end"} + . + {run_rc: ($run_rc | tonumber? // null), inputs_moved: $moved,
         phases: ($phases | split(" ") | map(select(length > 0)))}')"
@@ -1499,7 +1581,8 @@ pass_prepare() {
     local why p
     [[ -z "$pass_off" ]] || return 0
     pass_tree=$(git -C "$repo" rev-parse 'HEAD^{tree}' 2>/dev/null) || { pass_off="no git checkout"; return 0; }
-    why=$(pass_repo_clean)
+    # ⟨TLS-401⟩ A clean check that did not finish is no clean tree.
+    why=$(pass_repo_clean) || why=${why:-the clean check did not finish}
     [[ -z "$why" ]] || { pass_off=$why; return 0; }
     pass_listing "$logs/pass/bins" || { pass_off=$pass_fail; return 0; }
     pass_ctx "$logs/pass/ctx" || { pass_off=$pass_fail; return 0; }
@@ -1532,17 +1615,24 @@ pass_prepare() {
 # At a test phase's start: its key, and with --skip-proven the skip when a
 # record proves the phase (true), or why it runs (false).
 pass_phase() { # <phase> <argv>...
-    local name=$1 key rec why r_time r_tree r_chain age ago via=""
-    pass_cmd_of "$@" >"$logs/pass/$name.cmd" 2>/dev/null
+    local name=$1 key rec why r_time r_tree r_chain age ago via="" cmd
+    # ⟨TLS-398⟩ Written and read back checked: an empty command would key the phase
+    # without it.
+    pass_cmd_of "$@" >"$logs/pass/$name.cmd" 2>/dev/null && cmd=$(cat "$logs/pass/$name.cmd") || cmd=
     pass_inputs_phase "$name"
     if [[ -n "$pass_off" ]]; then
         why="no ctx: $pass_off"
-    elif ! pass_parts "$name" "$(cat "$logs/pass/$name.cmd")" >"$logs/pass/$name.parts"; then
+    elif [[ -z "$cmd" ]]; then
+        why="no ctx: cannot record the phase command"
+    elif ! pass_parts "$name" "$cmd" >"$logs/pass/$name.parts"; then
         why="no ctx: $pass_fail"
+    # ⟨TLS-401⟩ The key is a whole sha256, written checked; else no ctx.
+    elif ! key=$(pass_sha <"$logs/pass/$name.parts") || [[ ! "$key" =~ ^[0-9a-f]{64}$ ]] ||
+        ! echo "$key" >"$logs/pass/$name.key"; then
+        why="no ctx: cannot make or write the phase key"
     else
-        key=$(pass_sha <"$logs/pass/$name.parts")
-        echo "$key" >"$logs/pass/$name.key"
         if ((skip_proven)) && rec=$(pass_read "$pass_dir/bins/$name/$key"); then
+            pass_skipped=1
             echo "$rec" >"$logs/pass/$name.rested"
             read -r r_time r_tree _ _ _ r_chain <<<"$rec"
             age=$(($(date -u +%s) - $(date -u -d "$r_time" +%s)))
@@ -1580,19 +1670,21 @@ pass_walk() {
 # skipped): why the inputs moved during the run, or nothing.
 pass_recheck() {
     local why touched
-    why=$(pass_repo_clean)
+    # ⟨TLS-401⟩ A clean check that did not finish is no clean tree.
+    why=$(pass_repo_clean) || why=${why:-the clean check at the end did not finish}
     [[ -z "$why" ]] || { echo "$why"; return; }
     [[ "$(git -C "$repo" rev-parse 'HEAD^{tree}' 2>/dev/null)" == "$pass_tree" ]] || { echo "HEAD moved"; return; }
     if ! touched=$(presubmit_touched) || [[ -n "$touched" ]]; then
         echo "tracked files were modified: $(head -n 3 <<<"$touched" | paste -sd ' ' -)"
         return
     fi
-    pass_listing "$logs/pass/bins.end" || { echo "$pass_fail"; return; }
+    # ⟨TLS-401⟩ A failure never prints an empty line, which reads as "nothing moved".
+    pass_listing "$logs/pass/bins.end" || { echo "${pass_fail:-the cargo listing at the end failed}"; return; }
     cmp -s "$logs/pass/bins" "$logs/pass/bins.end" || {
         echo "the cargo listing changed: $(comm -13 "$logs/pass/bins" "$logs/pass/bins.end" | head -n 1)"
         return
     }
-    pass_ctx "$logs/pass/ctx.end" || { echo "$pass_fail"; return; }
+    pass_ctx "$logs/pass/ctx.end" || { echo "${pass_fail:-the context at the end failed}"; return; }
     cmp -s "$logs/pass/ctx" "$logs/pass/ctx.end" || {
         local added removed
         added=$(grep -vxF -f "$logs/pass/ctx" "$logs/pass/ctx.end" | head -n 1)
@@ -1601,14 +1693,16 @@ pass_recheck() {
         return
     }
     pass_walk
+    # ⟨TLS-401⟩ Its answer is what it printed; a nonzero status means it did not finish.
+    return 0
 }
 # After a passing summary: one record per phase (section 5), or why none.
 pass_record() { # <phase>...
     local why="" after="" name key line dest tmp n=0 r_time r_tree r_run r_chain
     if [[ -n "$pass_off" ]]; then
         why=$pass_off
-    elif [[ -s "$logs/pass/recheck" ]]; then
-        why=$(head -n 1 "$logs/pass/recheck")
+    elif [[ -n "$pass_moved" ]]; then
+        why=${pass_moved%%$'\n'*}
     elif [[ -z "$presubmit_tree" ]] || ! after=$(presubmit_clean_tree) || [[ "$after" != "$presubmit_tree" ]]; then
         why="the run's tree is not exactly HEAD's, or the run was started from another checkout"
     fi
@@ -1716,6 +1810,17 @@ phase_memory() { # <logs> [phase]
                     printf "cdo-gate:   memory %-24s no sample%s\n", p, open
             }
         }' "$1/phases.times" "$1/memory.timeline"
+}
+# ⟨TLS-401⟩ Whether any phase has a `<phase>.skipped` entry, even an empty or
+# half-written one: it is all the parallel layout's lane 2 leaves of its skips.
+# Each name is checked literally (a glob would read `[` in the logs path as a
+# pattern).
+pass_skipped_file() {
+    local p
+    for p in "${pass_phases[@]}"; do
+        [[ -e "$logs/$p.skipped" || -L "$logs/$p.skipped" ]] && return 0
+    done
+    return 1
 }
 summarize() {
     local phases=(program_resolve_harness lsp l4_summary_differential lib_cdo output_cdo)
@@ -1832,8 +1937,29 @@ summarize() {
         [[ ! -s "$logs/$name.runwhy" ]] ||
             echo "cdo-gate:   $name ran under --skip-proven: $(head -n 1 "$logs/$name.runwhy")"
     done
-    if [[ -s "$logs/inputs-moved" ]]; then
-        echo "cdo-gate:   inputs moved during the run after phases were skipped as proven: $(head -n 1 "$logs/inputs-moved"); re-run"
+    # ⟨TLS-401⟩ The live run judges the answer it holds (pass_moved), never a file
+    # a failed write could have lost. A replay reads the stored copy, or an older
+    # run's `inputs-moved`; a copy that is there but cannot be read is a move (no
+    # PASS on an answer it cannot see). No copy at all is nothing moved: such a run
+    # (pass_off, or older than TLS-232) never asked.
+    local moved="" r=$logs/pass/recheck
+    if [[ -n "$summary_dir" ]]; then
+        if [[ -s "$logs/inputs-moved" ]]; then
+            moved=$(head -n 1 "$logs/inputs-moved" 2>/dev/null)
+            moved=${moved:-its inputs-moved cannot be read}
+        elif pass_skipped_file && [[ -e "$r" || -L "$r" ]]; then
+            if [[ -f "$r" && -r "$r" ]]; then
+                moved=$(head -n 1 "$r") || moved="the stored end revalidation ($r) cannot be read"
+            else
+                moved="the stored end revalidation ($r) cannot be read"
+            fi
+        fi
+    elif [[ -n "$pass_moved" ]] && { ((pass_skipped)) || pass_skipped_file; }; then
+        moved=${pass_moved%%$'\n'*}
+    fi
+    [[ -n "$summary_dir" || -z "$pass_moved_unstored" ]] || echo "cdo-gate:   warning: $pass_moved_unstored"
+    if [[ -n "$moved" ]]; then
+        echo "cdo-gate:   inputs moved during the run after phases were skipped as proven: $moved; re-run"
         status=1
     fi
     # ⟨TLS-322⟩ A memory kill fails the run whatever its phases say (oom_judge).
@@ -3009,13 +3135,14 @@ kill "$sampler" 2>/dev/null
 wait "$sampler" 2>/dev/null
 
 # ⟨TLS-232⟩ Did any input move during the run? Asked once, after the last
-# phase: no record when one did, and a FAIL when a phase was skipped
-# (`inputs-moved`, which the summary reads).
+# phase: no record when one did, and a FAIL when a phase was skipped.
+# ⟨TLS-401⟩ The answer is kept in memory (`pass_moved`), which the verdict, the
+# records and the report read; `pass/recheck` is only its copy for `--summary=`.
 if [[ -z "$pass_off" ]]; then
-    pass_recheck >"$logs/pass/recheck"
-    if [[ -s "$logs/pass/recheck" ]] && compgen -G "$logs/*.skipped" >/dev/null; then
-        cp "$logs/pass/recheck" "$logs/inputs-moved"
-    fi
+    # A recheck that did not finish (killed, or a failed fork) is no "nothing moved".
+    pass_moved=$(pass_recheck) || pass_moved=${pass_moved:-the end revalidation did not finish}
+    printf '%s' "${pass_moved:+$pass_moved$'\n'}" >"$logs/pass/recheck" ||
+        pass_moved_unstored="cannot store the end revalidation in $logs/pass/recheck (a run that skipped replays as not judged)"
 fi
 
 # ⟨TLS-308⟩ A lost holder stops here (exit 2): no pass record for phases run unheld.
@@ -3043,7 +3170,18 @@ else
 fi
 # ⟨TLS-308⟩ Ended normally (any verdict): this entry's in-flight record goes.
 heal_done
+# ⟨TLS-401⟩ A run that skipped and could not store its end revalidation is no pass
+# to a replay either: it keeps the marker, which then says why (or, if that write
+# fails too, its first "not judged").
+keep_marker=""
+if [[ -n "$pass_moved_unstored" ]] && { ((pass_skipped)) || pass_skipped_file; }; then
+    keep_marker=1
+    # A memory-kill reason already there stays (it FAILs the replay too).
+    [[ -n "$oom_said" ]] ||
+        echo "cdo-gate: FAIL: the end revalidation of a run that skipped phases was not stored: not judged. Re-run it." \
+            >"$logs/memory-kill"
+fi
 # ⟨TLS-322⟩ Last: a run stopped before this line never replays as a pass.
-[[ -n "$oom_said" ]] || rm -f "$logs/memory-kill" \
+[[ -n "$oom_said" || -n "$keep_marker" ]] || rm -f "$logs/memory-kill" \
     || echo "cdo-gate: warning: cannot remove $logs/memory-kill: --summary will say this run was not judged"
 exit "$rc"

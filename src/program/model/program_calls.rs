@@ -132,8 +132,8 @@ use crate::program::node::{AppRef, ObjKey, ObjectNodeId, RoutineNodeId};
 use crate::program::node_extract::{AbiParams, ObjectNode};
 use crate::program::resolve::decl_surface::DeclSurface;
 use crate::program::resolve::edge::{
-    CanonicalSpan, DispatchShape, EdgeKind, Evidence, Route, RouteTarget, SetCompleteness,
-    UnknownReason as PReason, callee_fp,
+    CanonicalSpan, Condition, DispatchShape, EdgeKind, Evidence, Route, RouteTarget,
+    SetCompleteness, UnknownReason as PReason, callee_fp,
 };
 use crate::program::resolve::full::{
     ClassifiedEdge, ObligationKind, ProgramContext, ProgramReport, can_fire_trigger,
@@ -229,6 +229,9 @@ pub struct SiteCensus {
     /// Trigger routes into a dependency table (S3.6): recorded in
     /// `ResolvedCalls::external_targets` under the operation's id, no edge.
     pub adapter_trigger_dependency_routes: usize,
+    /// ENG-691: platform-event subscribers outside the model (a dependency's, in a model
+    /// without its body): no edge, not a loss.
+    pub adapter_platform_event_dependency_routes: usize,
     /// Ambiguous-overload candidates in a dependency (S3.6): recorded in
     /// `ResolvedCalls::external_targets` under the call site's id. The edge
     /// keeps the workspace candidates only, or becomes an external call when
@@ -245,7 +248,16 @@ pub struct SiteCensus {
     /// Call/run edges with more than one route outside an interface or
     /// ambiguous shape. Since engine-switch S3.6 they convert as an ambiguous
     /// candidate set (every route); they used to keep the first route only.
+    /// ENG-708: a two-reading edge is counted apart ([`Self::adapter_two_reading_sites`]).
     pub adapter_multi_route_sites: usize,
+    /// ENG-708: two-reading edges (ENG-707's `mark_two_readings`: a procedure beside the platform
+    /// method, or ENG-659's pairs, every route not firing by default). They convert as an
+    /// ambiguous candidate set by design, so they are no loss.
+    pub adapter_two_reading_sites: usize,
+    /// ENG-708: the platform method's route of a two-reading edge, which the model has no
+    /// candidate for (only routines are): the reading stays on the program edge (the call graph,
+    /// `alsem graph`, graphify); not a loss.
+    pub adapter_two_reading_platform_routes: usize,
     /// Call/run edges with no route at all.
     pub adapter_empty_route_sites: usize,
     /// `ExternalTarget` call edges by the L2 receiver type. A record
@@ -552,6 +564,10 @@ struct Join<'a> {
     /// (the census's `implicit_trigger_matched`): `(routine index, op
     /// index)` → edge.
     ops: HashMap<(usize, usize), &'a ClassifiedEdge>,
+    /// ENG-691: L3 record ops whose program `ImplicitTrigger` edge does not fire (`SetFilter`):
+    /// kept apart from [`Self::ops`] (which carries trigger semantics) so only a platform event
+    /// the op raises is flattened from it.
+    quiet_ops: HashMap<(usize, usize), &'a ClassifiedEdge>,
 }
 
 /// The production join (#160 step 10): [`key_join`] over the rows and their
@@ -1548,6 +1564,7 @@ fn key_join<'a>(
     let (mut seen_calls, mut seen_record_ops, mut seen_op_sites) =
         (HashSet::new(), HashSet::new(), HashSet::new());
     let (mut matched_calls, mut matched_ops) = (HashMap::new(), HashMap::new());
+    let mut quiet_ops = HashMap::new();
     let (mut matched, mut no_site, mut shape, mut fp, mut caller) = (0, 0, 0, 0, 0);
     for (ri, r) in ws.routines.iter().enumerate() {
         let has_sites = !(r.call_sites.is_empty()
@@ -1690,6 +1707,10 @@ fn key_join<'a>(
         if ce.edge.kind == EdgeKind::ImplicitTrigger {
             if !ce.site.is_some_and(|s| s.fires) {
                 op_site += 1;
+                // ENG-691: a quiet op (`SetFilter`) may still raise a platform event.
+                for &(ri, oi) in model_record_ops.get(k).into_iter().flatten() {
+                    quiet_ops.insert((ri, oi), *ce);
+                }
             } else if let Some(at) = model_record_ops.get(k) {
                 it_matched += 1;
                 for &(ri, oi) in at {
@@ -1771,6 +1792,7 @@ fn key_join<'a>(
         census: c,
         calls: matched_calls,
         ops: matched_ops,
+        quiet_ops,
     }
 }
 
@@ -1868,6 +1890,32 @@ fn convert<'a>(
             _ => None,
         })
         .collect();
+    // ENG-691: each builtin call's platform-event edge, by its site (the key its catalog call
+    // shares), and each test's handler edge, by its test.
+    let mut platform_event_edges: HashMap<_, &ClassifiedEdge> = HashMap::new();
+    let mut test_handler_edges: HashMap<&RoutineNodeId, Vec<&ClassifiedEdge>> = HashMap::new();
+    // The platform-event edges the call-site loop flattened (the record-operation loop skips
+    // them).
+    let mut platform_events_flattened: HashSet<(&RoutineNodeId, &CanonicalSpan, u64)> =
+        HashSet::new();
+    for ce in view.all_edges() {
+        match ce.obligation_kind() {
+            ObligationKind::PlatformEvent => {
+                if let Some(k) = ce.obligation_site() {
+                    platform_event_edges.insert(k, ce);
+                }
+            }
+            // Every declaration of a test (`#if` arms share a node) keeps its own edge
+            // (review r1 1): each row takes the ones its own `HandlerFunctions` names.
+            ObligationKind::TestHandler => {
+                test_handler_edges
+                    .entry(&ce.edge.from)
+                    .or_default()
+                    .push(ce);
+            }
+            _ => {}
+        }
+    }
     // B6: a dataset insert or modify raises table events too.
     let dataset_events = view.site_facts.iter().any(|(_, f)| {
         let f = f.rare();
@@ -1885,7 +1933,7 @@ fn convert<'a>(
                 .is_some_and(|cr| !cr.table_events.is_empty())
     });
     let event_flow: HashMap<&RoutineNodeId, &ClassifiedEdge> =
-        if table_event_edges.is_empty() && !dataset_events {
+        if table_event_edges.is_empty() && platform_event_edges.is_empty() && !dataset_events {
             HashMap::new()
         } else {
             view.all_edges()
@@ -1922,6 +1970,12 @@ fn convert<'a>(
     // operations' trigger and table-event edges (B6).
     for (ri, r) in ws.routines.iter().enumerate() {
         let ix = RoutineIx::of(ri);
+        // ENG-691: the handlers a test runs (its row's node's edge).
+        if let Some(Some(node)) = row_nodes.node_of.get(ri)
+            && let Some(th) = test_handler_edges.get(node)
+        {
+            edges.extend(conv.test_handlers(ix, r, th, &mut c));
+        }
         for (ci, cs) in r.call_sites.iter().enumerate() {
             let program_edge = j.calls.get(&(ri, ci));
             if let Some(start) =
@@ -2004,10 +2058,13 @@ fn convert<'a>(
             }
             // ENG-22: the platform's `IsInWriteTransaction()` (bare or
             // `Database.`), as the resolver decided it (a procedure of that
-            // name is no such call).
+            // name is no such call). ENG-706: not one reading of two (an own procedure of the
+            // name may bind instead), or the guard it stands for would clear a commit it
+            // may not guard.
             if program_edge.is_some_and(|ce| {
                 ce.edge.routes.iter().any(|r| {
-                    matches!(&r.target, RouteTarget::Builtin(b)
+                    r.fires_by_default()
+                        && matches!(&r.target, RouteTarget::Builtin(b)
                         if b.0 == "isinwritetransaction" || b.0 == "Database::isinwritetransaction")
                 })
             }) {
@@ -2074,6 +2131,26 @@ fn convert<'a>(
                 dataset_ops.try_call_sites.push((ri, ci));
             }
             edges.extend(site_edges);
+            // ENG-691: the subscribers of the platform events the builtin raises.
+            if let Some((k, pe)) = program_edge
+                .filter(|ce| ce.obligation_kind() == ObligationKind::CallSite)
+                .and_then(|ce| {
+                    let k = ce.obligation_site()?;
+                    Some((k, *platform_event_edges.get(&k)?))
+                })
+            {
+                // A table's `SetFilter` overload with both readings kept is a call site AND a
+                // record operation (`ir_walk`): flattened once, here (review r1 4).
+                platform_events_flattened.insert(k);
+                edges.extend(conv.platform_events(
+                    ix,
+                    r,
+                    (cs.id.as_str(), cs.operation_id.as_str()),
+                    pe,
+                    &event_flow,
+                    &mut c,
+                ));
+            }
             bindings_per_site.push((cs.id.clone(), bindings));
             // B6: the platform's own operations on the run object's dataset.
             if let Some(run) = program_edge
@@ -2140,6 +2217,26 @@ fn convert<'a>(
     }
     for (ri, r) in ws.routines.iter().enumerate() {
         for (oi, op) in r.record_operations.iter().enumerate() {
+            // ENG-691: a quiet record operation (it fires no trigger, so the join keeps it out of
+            // `ops`) that raises a platform event: `Rec.SetFilter` with a `%` token. Keyed by the
+            // operation's id, where its guards are recorded.
+            if let Some(pe) = j
+                .quiet_ops
+                .get(&(ri, oi))
+                .filter(|ce| ce.obligation_kind() == ObligationKind::CallSite)
+                .and_then(|ce| ce.obligation_site())
+                .filter(|k| !platform_events_flattened.contains(k))
+                .and_then(|k| platform_event_edges.get(&k))
+            {
+                edges.extend(conv.platform_events(
+                    RoutineIx::of(ri),
+                    r,
+                    (op.id.as_str(), op.id.as_str()),
+                    pe,
+                    &event_flow,
+                    &mut c,
+                ));
+            }
             if let Some(ce) = j.ops.get(&(ri, oi)) {
                 c.adapter_program_trigger_ops += 1;
                 // ENG-06: a trigger-capable op on a table that did not resolve.
@@ -2170,6 +2267,24 @@ fn convert<'a>(
                     &event_flow,
                     &mut c,
                 ));
+                // ENG-691: a record operation that raises a platform event (`Rec.SetFilter`
+                // with a `%` token, `Filter Helper Triggers.Make*Filter`): keyed by the
+                // operation's id, where its guards are recorded, as its table events are.
+                if ce.obligation_kind() == ObligationKind::CallSite
+                    && let Some(pe) = ce
+                        .obligation_site()
+                        .filter(|k| !platform_events_flattened.contains(k))
+                        .and_then(|k| platform_event_edges.get(&k))
+                {
+                    edges.extend(conv.platform_events(
+                        RoutineIx::of(ri),
+                        r,
+                        (op.id.as_str(), op.id.as_str()),
+                        pe,
+                        &event_flow,
+                        &mut c,
+                    ));
+                }
             } else if matches!(
                 op.op.as_str(),
                 "Insert" | "Modify" | "Delete" | "Validate" | "Rename"
@@ -2442,7 +2557,12 @@ impl<'a> Converter<'a> {
     ) -> Option<BackgroundStart> {
         use crate::program::resolve::background::{self as bg, StartTarget};
         let starter = ce.edge.routes.iter().find_map(|r| match &r.target {
-            RouteTarget::Builtin(b) => bg::starter_of_builtin(b),
+            // ENG-659 (review r1): not one reading of two (a route that does not fire by default).
+            // No output reaches this today (review r2): the model's start names a codeunit only at
+            // a body-fact `BACKGROUND_TASK` row (`CurrPage.`/bare spelling), and neither pairs a
+            // procedure with the platform starter yet (`CurrPage.` binds the platform; bare calls
+            // are ENG-706, which must pin it).
+            RouteTarget::Builtin(b) if r.fires_by_default() => bg::starter_of_builtin(b),
             _ => None,
         })?;
         if ce.obligation_kind() != ObligationKind::CallSite {
@@ -2705,12 +2825,33 @@ impl<'a> Converter<'a> {
             return Some((edges, state.bindings));
         }
         // S3.6: no route is cut. A call edge with several routes outside an
-        // interface or a run (the resolver makes none today but the split
-        // above: `Exact` has one route) converts as the closed candidate set
-        // it is, never as its first route.
+        // interface or a run (the split above; ENG-173/707/659's two-reading
+        // edges; a table's own overload set the record rule makes `Exact`)
+        // converts as the closed candidate set it is, never as its first route.
+        // ENG-708: a two-reading edge converts so by design; counted apart from losses. Keyed on
+        // the shapes `mark_two_readings` makes, so no other conditional multi-route edge leaves
+        // `losses()`: every route `SomeBuilds` (ENG-651/659, the build decides) with at most one
+        // platform route, or every route `AmbiguousDispatch` with exactly one platform route
+        // (ENG-173/707, the argument types decide). A table's own overload set also carries
+        // `AmbiguousDispatch` and can reach here as an Exact edge with no platform route (review
+        // r1, Opus P2): it stays a loss.
+        let platform_routes = edge
+            .routes
+            .iter()
+            .filter(|r| matches!(r.target, RouteTarget::Builtin(_)))
+            .count();
+        let all_have = |c: Condition| edge.routes.iter().all(|r| r.conditions.contains(&c));
+        let two_reading = edge.shape == DispatchShape::Exact
+            && edge.routes.len() > 1
+            && ((all_have(Condition::SomeBuilds) && platform_routes <= 1)
+                || (all_have(Condition::AmbiguousDispatch) && platform_routes == 1));
         let shape = match edge.shape {
             DispatchShape::Exact if edge.routes.len() > 1 => {
-                c.adapter_multi_route_sites += 1;
+                if two_reading {
+                    c.adapter_two_reading_sites += 1;
+                } else {
+                    c.adapter_multi_route_sites += 1;
+                }
                 DispatchShape::AmbiguousOverload
             }
             s => s,
@@ -2740,6 +2881,8 @@ impl<'a> Converter<'a> {
                 for route in dep_routes {
                     if self.record_target(&cs.id, route) {
                         c.adapter_ambiguous_dependency_candidates += 1;
+                    } else if two_reading && matches!(route.target, RouteTarget::Builtin(_)) {
+                        c.adapter_two_reading_platform_routes += 1;
                     } else {
                         c.adapter_routes_dropped += 1;
                     }
@@ -3910,6 +4053,140 @@ impl Converter<'_> {
                 e
             })
             .collect()
+    }
+
+    /// ENG-691: the model edges of a raising call's platform-event edge `pe`, flattened as
+    /// [`Self::table_event_edges`] flattens a record operation's: one per model subscriber of
+    /// each publisher `pe` routes to (that publisher's event flow), keyed by the call's own ids
+    /// `(site, operation)`: a builtin call's `(cs.id, cs.operation_id)`, a record operation's
+    /// (`Rec.SetFilter`, no call site) `(op.id, op.id)`; [`DispatchKind::PlatformEvent`], the
+    /// event in [`TableEventMeta`]. Conditional
+    /// (`Maybe`) when the call only may raise the event (`Condition::MayRaise`) or the
+    /// subscription may be skipped (a route condition). A subscriber outside the model is
+    /// counted, not edged (S3.6).
+    fn platform_events(
+        &self,
+        ix: RoutineIx,
+        r: &ModelRoutine,
+        (site, operation): (&str, &str),
+        pe: &ClassifiedEdge,
+        event_flow: &HashMap<&RoutineNodeId, &ClassifiedEdge>,
+        c: &mut SiteCensus,
+    ) -> Vec<CallEdge> {
+        use crate::engine::l4::combined_graph::TriggerFires;
+        let mut out: Vec<(String, String, bool)> = Vec::new();
+        for publisher in &pe.edge.routes {
+            let RouteTarget::Routine(pid) = &publisher.target else {
+                continue;
+            };
+            let Some(flow) = event_flow.get(pid) else {
+                continue;
+            };
+            let event_id = crate::program::model::events::encode_event_id(
+                &self.model_object_id(&pid.object),
+                pid.name_lc.as_str(),
+            );
+            for route in &flow.edge.routes {
+                match self.target(route) {
+                    Target::Model(t) => out.push((
+                        t.id.clone(),
+                        event_id.clone(),
+                        !publisher.conditions.is_empty() || !route.conditions.is_empty(),
+                    )),
+                    // A workspace subscriber the model lacks: a loss.
+                    Target::MissingFromModel => c.adapter_routes_dropped += 1,
+                    // A dependency subscriber outside this model (a single-app model holds no
+                    // dependency body): no edge, as before ENG-691, and no loss.
+                    Target::Outside => c.adapter_platform_event_dependency_routes += 1,
+                }
+            }
+        }
+        // One edge per (subscriber, event); an unconditional reading wins (`false` sorts first).
+        out.sort();
+        out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        out.into_iter()
+            .map(|(to, event_id, conditional)| {
+                // Keyed by the call's own ids: its site (where its guards are recorded,
+                // `param_guard`) and its operation. A reader that binds a call site's arguments
+                // to its callees skips this kind: the subscriber takes none of them.
+                let mut e = CallEdge::base(ix, &r.id, site, operation);
+                e.to = Some(to);
+                e.dispatch_kind = DispatchKind::PlatformEvent;
+                e.fires = Some(if conditional {
+                    TriggerFires::Maybe
+                } else {
+                    TriggerFires::Always
+                });
+                e.resolution = if conditional {
+                    Resolution::Maybe
+                } else {
+                    Resolution::Resolved
+                };
+                e.table_event = Some(crate::program::model::calls::TableEventMeta {
+                    event_id,
+                    conditional,
+                });
+                e
+            })
+            .collect()
+    }
+
+    /// ENG-691: the model edges of test `r`'s handler edge `th`: one per bound handler in the
+    /// model, keyed by a synthetic site `<test id>#handler#<handler name>@<row's first line>` (no call site runs
+    /// it: the test runner does), [`DispatchKind::TestHandler`], `Resolved` (the runner fails a
+    /// test whose named handler never ran, BC 28.4 probe P1).
+    ///
+    /// Review r1 (1) and r2 (1): the declarations of one test in `#if` arms share a node, and
+    /// each has its own edge (`th`, every edge of the node), with the routes the binder gave
+    /// THAT declaration (its own build's handlers, `member_catalog::bound_test_handlers`). Row
+    /// `r` takes only the edge of its own declaration: the one whose site (the
+    /// `HandlerFunctions` argument) lies in `r`'s declaration lines (its first attribute to its
+    /// end; both arms of one object are in one file). The synthetic site carries the row's
+    /// first line, so two rows of one id never share a site id (the snapshot's PD index keys
+    /// edges by it).
+    fn test_handlers(
+        &self,
+        ix: RoutineIx,
+        r: &ModelRoutine,
+        th: &[&ClassifiedEdge],
+        c: &mut SiteCensus,
+    ) -> Vec<CallEdge> {
+        // `source_anchor` may count lines from 1 and `declaration_start_line` from 0: the end
+        // bound tolerates either (the next arm starts after an `#else` line).
+        let (first, last) = (
+            r.declaration_start_line,
+            r.source_anchor.end_line.saturating_add(1),
+        );
+        let own = th.iter().filter(|e| {
+            let line = e.edge.site.span.start.line;
+            first <= line && line <= last
+        });
+        let mut out: Vec<CallEdge> = Vec::new();
+        for route in own.flat_map(|e| e.edge.routes.iter()) {
+            match self.target(route) {
+                Target::Model(t) => {
+                    let site = format!(
+                        "{}#handler#{}@{}",
+                        r.id,
+                        t.name.fold_identifier(),
+                        r.declaration_start_line
+                    );
+                    if out
+                        .iter()
+                        .any(|e| e.callsite_id == site && e.to.as_deref() == Some(t.id.as_str()))
+                    {
+                        continue;
+                    }
+                    let mut e = CallEdge::base(ix, &r.id, &site, &site);
+                    e.to = Some(t.id.clone());
+                    e.dispatch_kind = DispatchKind::TestHandler;
+                    e.resolution = Resolution::Resolved;
+                    out.push(e);
+                }
+                Target::MissingFromModel | Target::Outside => c.adapter_routes_dropped += 1,
+            }
+        }
+        out
     }
 
     /// Whether subscriber `sid` subscribes to platform event `event_lc` for

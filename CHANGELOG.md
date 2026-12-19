@@ -7,6 +7,386 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (ENG-706: a bare call keeps its maybe-absent procedure beside what the search finds)
+
+- A bare call `Name(...)` whose procedure may be absent from the call's build (its file sets its
+  own preprocessor symbols, which the engine does not read: ENG-662) was one `buildUnsure`
+  unknown wherever another binding was possible. The bare search now sets that procedure aside
+  and searches on as if it were absent: the own object's (or its extension set's) procedure
+  where the search would return it, and a record place's table procedure as a place that lacks
+  the name. A sure answer of a complete search joins the set-aside procedures on one edge, each
+  route `someBuilds` (ENG-707's `mark_two_readings`): the procedure and the page's instance
+  method, the source table's procedure and the page's own, a dataitem table's and the request
+  page table's, the procedure and the record's own method, up to three readings.
+- It stays one `buildUnsure` unknown when the rest of the search is not sure: a place it leaves
+  unsure (a Record method it cannot bind, a candidate set aside for another reason than access),
+  a scope it cannot search, an answer that is itself unknown (a precedence collision), an
+  incomplete app closure, or an unplaced table extension declaring the name (ENG-715 narrows the
+  last two to searches that read a table scope). A search that finds only the set-aside
+  procedures again (a request page over the dataitem's own table) keeps its own answer, unmarked.
+- For the 30 platform names whose binding a reader asks (`BARE_VERDICT_NAMES`, such as
+  `GetLastErrorText`), the pair reads `bindingUndecided` (was `buildUnsure`): the verdict needs
+  one route.
+- `prove`, `explain` and the other model answers do not move (the model reads a multi-route edge
+  as ambiguous). The call graph, `alsem graph` and the graphify export list both readings. A
+  two-reading `IsInWriteTransaction` marks no commit guard (the model fact now reads only a
+  route that fires by default), and a two-reading `EnqueueBackgroundTask` starts nothing.
+- Tests: `cli_eng662_unsure_alone` (17 bare sites, the workspace's unknowns by reason, 11
+  recorded breaks), `cli_eng22`'s two-reading guard row, and the adapter test of the
+  write-transaction fact. Plan and code reviewed in two rounds each (sol + Opus).
+- Measured against af08cdfa5, on CDO and DO: no site of this shape exists there (no `buildUnsure`
+  unknown before), so nothing moved: findings (CDO 2138 primary, 31216 all; DO 2187, 31189), 0
+  fingerprints, unknown 0, dependency bodies, `alsem events table`, and `alsem graph` byte-identical
+  on CDO, DO and DO's test apps. cdo-speed PASS: instructions x0.9996 for the build and x0.9988
+  for the round total; peak memory 6543 to 6579 MiB.
+
+### Fixed (TLS-402: `cdo-gate --skip-proven` reads back its context file and its grammar symlink list, and keeps its temp files out of the walked folders)
+
+- **The context file** (the inputs every phase shares) was written by one grouped redirect, which
+  was judged by its last command only. A line lost earlier left the file short, and it still
+  read as written; with the same fault in the recording and the skipping run, the key lacked
+  those inputs. Now the text is built in memory, written with one checked `printf`, and read back
+  (`cmp`). A difference refuses with `the context file does not read back as written`. Each
+  keyed environment line is checked too. In a normal run the file holds the same lines as
+  before (records made before this change miss in any case, since cdo-gate itself is part of
+  every key).
+- **The grammar clone's symlink list** now ends with an `end` entry the reading loop must reach.
+  A read error had looked like the list's end, so a symlink pointing outside the clone could be
+  missed. Without the entry: `cannot read the grammar clone's symlink list`.
+- **One false refusal fewer:** `pass_grep`'s temp file was made in `$TMPDIR`. With `TMPDIR`
+  inside the CDO workspace or the grammar clone, making and removing it moved a walked folder's
+  ctime, so a run recorded nothing. It now goes in the run's own log folder (made before the
+  run's stamp and, with no `CARGO_TARGET_DIR`, under the checkout's `target/`, which the walk
+  does not visit); before the log folder exists, `$TMPDIR` as before. Other writers to such a
+  `TMPDIR` still void the record (in the safe direction) when they write there during the run:
+  cargo, rustc or a test, the speed phase's own list (kept in `$TMPDIR`: a read fault of it
+  could skip the speed phase), and bash's here-string files (TLS-405). A real change in the
+  workspace during such a run still voids the record. `pass_grep` also compares its temp file
+  with the text after grep has read it: a lost or changed write had read as "no match".
+- Six tests in `tests/tooling/skip_proven.rs`: a lost context write, a short symlink list, a
+  lost write of `pass_grep`'s temp file and one changed just before grep reads it, a `TMPDIR` in
+  the workspace (it records), and the same with a file touched during the run (it does not).
+
+### Fixed (TLS-401: `cdo-gate --skip-proven` judges the end recheck's answer, not a file copy of it)
+
+- **A failed copy could turn a moved run into a PASS.** After the last phase, the gate asks
+  whether any input moved during the run. The answer went to `pass/recheck`, and was copied to
+  `inputs-moved` when a phase had been skipped. The summary FAILed only if `inputs-moved` was a
+  non-empty file.
+  So when a phase skipped, a running phase changed an input, and the `cp` failed (a full disk, a
+  write error), the gate said PASS.
+- **A failed store could let a moved run record.** `pass_record` wrote no record only if
+  `pass/recheck` was a non-empty file. A failed or empty write let it record for moved inputs.
+- Now the answer is kept in memory (`pass_moved`), and the verdict, `pass_record` and the inputs
+  report read it. A recheck that did not finish (a nonzero status), a recheck step that
+  failed without a reason (the end's cargo listing could not be written), or an end clean
+  check that did not finish counts as a move. A start clean check that did not finish no
+  longer reads as a clean checkout: the run skips and records nothing.
+  `pass/recheck` is only the answer's stored copy, written checked. If it cannot be stored, the
+  live verdict is still right and the run warns. On Linux, a run that skipped phases then also
+  keeps its "not judged" marker (`memory-kill`), so its replay FAILs with that reason. The copy
+  to `inputs-moved` is gone. The replay (`--summary=`) reads `pass/recheck` beside a skipped
+  phase. A stored copy that is not a readable file FAILs the replay, and so does an older run
+  folder's `inputs-moved` that is not empty, even when it cannot be read.
+- **The phase key** must now be a whole sha256 and be written to `pass/<phase>.key`. Otherwise
+  the phase runs with `no ctx: cannot make or write the phase key`. Before, a phase whose key
+  file could not be written skipped on the key held in memory: not a wrong skip, but its key
+  file was missing.
+- **The verdict knows its skips from memory too** (`pass_skipped`), and also counts any
+  `<phase>.skipped` entry, an empty one included: in the parallel layout, lane 2 runs in a
+  background subshell, and its skips show only there. The entries are checked by name, not with
+  a glob, which a `[` in the logs path would break. A missing or empty `.skipped` file already
+  fails its phase ("no test ran"), so this guards the run's reason ("inputs moved"), not its
+  verdict.
+- Thirteen tests in `tests/tooling/skip_proven.rs`: a failed copy, a failed store (with a
+  skip, and without one), a failed write of the end's cargo listing, a phase key that cannot be
+  written, a malformed phase key, skip files that are gone (sequential), empty skip files from
+  lane 2 (parallel), an old run folder's replay, a replay from a folder whose path holds `[x]`,
+  a replay whose read of the stored answer fails, and a killed clean check at the start and at
+  the end. The first three reproduce the fault on the old script: a PASS, a PASS, and 6 records
+  for a moved input (the per-user config; a moved tracked file is caught again by the record's
+  own tree check). The failed-store tests also check the replay and the inputs report's
+  `inputs_moved`.
+
+### Fixed (ENG-708: a two-reading call is no adapter loss)
+
+- The model adapter converts an `Exact` call edge with several routes as an ambiguous candidate set
+  (S3.6) and counted it in `adapter_multi_route_sites`, and a platform route it has no candidate for
+  in `adapter_routes_dropped`: both in `SiteCensus::losses()`, which the CDO ratchet
+  `adapter_cross_app_losses_on_cdo` holds at zero. ENG-707/659's two-reading edges (a procedure
+  beside the platform method, or an extension's procedure beside its base's) convert that way by
+  design, so the first such call on CDO would have failed the ratchet with nothing lost. They now
+  count in `adapter_two_reading_sites` and their platform route in
+  `adapter_two_reading_platform_routes`, outside `losses()`. The conversion itself is unchanged.
+- Keyed on the shapes `mark_two_readings` makes: every route `SomeBuilds` with at most one platform
+  route, or every route `AmbiguousDispatch` with exactly one. Any other conditional multi-route
+  edge stays a loss: a table's own overload set the record rule makes `Exact` (`AmbiguousDispatch`,
+  no platform route), routes that are `ManualBinding`, or more than one platform route.
+- Tests: the adapter test `only_a_two_reading_call_is_no_adapter_loss` (six edge shapes, each guard
+  with a break). `docs/2026-10-04-b3-site-census.md` names the two counters.
+- Measured against 3925bf618, on CDO and DO: no two-reading edge exists there, so nothing moved:
+  findings (CDO 2138 primary, 31216 all; DO 2187, 31189), 0 fingerprints, unknown, dependency
+  bodies, `alsem events table`, and `alsem graph` byte-identical on CDO, DO and DO's test apps.
+  cdo-speed PASS: instructions x0.9961 for the build and x0.9994 for the round total; peak memory
+  6549 to 6641 MiB.
+
+### Fixed (TLS-398: `cdo-gate --skip-proven` checks the steps that feed its key and its clean checks)
+
+A step that failed was taken as an empty result. A clean check then passed, or the key lost an
+input, and the run could still skip or record. Each step listed below now refuses: no skip and no
+record, for the run or for the phase. Each has a fault test, except three: the environment listing
+(`compgen -e`, a builtin no stub can fail), the read of the grammar's symlink list (a file the run
+writes just before) and the phase command's write (its test fails the read back). On the old
+script, the tests that skip or record there
+reproduce the fault. Two did not: the context file's write and read. The old record writer reads
+the context file again, so it gave up on each phase ("could not write the pass record"). Those two
+guards, and the temp-file guard, are proven by removing each check. For a run with no fault, the
+key's format and text are unchanged. Records written before this change still miss once it lands,
+because `scripts/cdo-gate` is itself keyed by content.
+
+- **One fault, in the skip run alone, could skip a phase on changed input.** Three clean checks
+  ran `grep … || true`. That hides grep's error (2) as "no match". A here-string bash could not
+  create is worse: it gives 1, grep's own "no match". (Bash pipes a small here-string; a large one,
+  such as a big checkout's file list, goes through a temp file, which a full `$TMPDIR` fails.) So
+  an edited file read as clean, although the key holds only a commit:
+  - an assume-unchanged or skip-worktree file in the checkout;
+  - a modified file in the grammar clone;
+  - a modified tracked file in the CDO workspace.
+
+  The submodule check had the same flaw (the repo has no submodule). All four now grep a temp file
+  through `pass_grep`, which returns 2 when it cannot write that file, and refuse unless grep says
+  0 or 1. The `LC_*`/`CLICOLOR*` name filter does the same. The submodule and assume-unchanged
+  checks (`pass_flagged`) also guard the pre-submit record and the speed check's grammar check
+  (`speed_grammar`), which now refuse on such a fault too. The gate now needs a writable `$TMPDIR` for these checks.
+- **A file system type `stat` could not read passed the same-type check**: two failed reads gave
+  two equal empty strings. Each read is now checked.
+- **A failed symlink scan read as "no symlink".** The grammar clone's scan lost `find`'s status in
+  `done < <(find …)`, and the CDO workspace's scan ignored it. A link out of either then went
+  unchecked. Both now refuse.
+- **A config file the key could not hash was keyed as `unreadable`**, a value two faulted runs
+  shared whatever the file held. It now refuses.
+- **A fault in both the recording run and the skipping run could drop an input from the key.**
+  - The context file's write was unchecked; a failure keyed the phase on its command alone.
+  - The CDO workspace's commit was read inside that write, unchecked.
+  - The `LC_*`/`CLICOLOR*` name list was unchecked (`compgen -e` is now checked on its own: in
+    one pipeline, a lost listing gave grep's "no match").
+  - `pass_parts` read the tree key and hashed the context unchecked.
+  - The phase command was written and read back unchecked.
+
+  The first three now refuse the run. The last two give that phase no key.
+
+### Fixed (TLS-399: the records-lock test no longer leaks its `sleep`)
+
+- `skip_proven::pass_records_wait_for_the_records_lock` held the records lock with
+  `flock -o … sleep 120` and killed only `flock`. Its `sleep` kept the test's output open for up
+  to two minutes, and nextest flagged the test as leaky on every gate. The hold now runs in its
+  own process group, which is killed whole when the test drops it (`cdo_slot::Reap`/`owned`, the
+  pattern `before_after` already uses). Tests only.
+
+### Fixed (ENG-691: the AL a builtin hands over is reached by an edge)
+
+- Two kinds of AL run inside a builtin call, and no edge reached them, so `query touches` (down
+  and up), the capability cone and the solver gave a false "no" for their writes: a test's
+  handlers, and the subscribers of a platform event a builtin raises.
+  - **Test handlers.** A `[Test]` routine now has an edge to each handler its
+    `[HandlerFunctions('A,B')]` names (`EdgeKind::TestHandler`; the model's `test-handler`
+    edges). A name binds only to a routine of the same codeunit that carries a handler attribute
+    (`[MessageHandler]`, `[ConfirmHandler]`, ...) and that some build of the test also declares
+    (a handler only the other `#if` arm declares is not bound): `member_catalog::bound_test_handlers`.
+    A test declared in two `#if` arms runs, in each arm, only the handlers that arm's own
+    `HandlerFunctions` names. BC 28.4 fails a test whose named handler never ran, so a passing test
+    runs each one. `alsem graph` and `digest --tests` keep their own name-only binding (the kind
+    check would change their output).
+  - **Platform events.** A builtin call that raises a platform codeunit's event now has a second
+    edge to that event's publisher (`EdgeKind::PlatformEvent`), and the model one edge per
+    subscriber (`platform-event`), only when a loaded app subscribes (whatever the raising app's
+    closure sees: the platform raises the event for every subscriber). The builtins and when they
+    raise (source: BC 28.4 probes P1-P4, /work/.al-sem/engine-notes/eng691/plan.md;
+    `member_catalog::PLATFORM_EVENT_EDGES`): `Round(x)` with no precision
+    (`UI Helper Triggers.GetDefaultRoundingPrecision`; `Round(x, 0.01)` raises nothing),
+    `CaptionClassTranslate`, `Record.SetFilter` / `FieldRef.SetFilter` / `Query.SetFilter` when the
+    filter text holds a `%` token (a `%` that starts a value and is followed by a letter; `'50%'`,
+    `'%*'`, `'a%b'`, `%1` raise nothing), and `Record.SetView` / `RecordRef.SetView` for each
+    `Field=FILTER(...)` holding one: `Filter Helper Triggers.Make*Filter` of the field's type (Text,
+    Code, Date, DateTime, Time, Integer; none for Decimal or Option; every one when the type is not
+    known). A date field's literal word that is no standard date word (`'YESTERDAY'`) may raise
+    `MakeDateFilter` too. A filter text the call does not show, an unknown type, a date word, or a
+    platform reading one of two (a table's own `SetFilter` may bind instead) may raise it: that
+    route carries the new condition `MayRaise` (not by default).
+  - `GlobalLanguage` and `WindowsLanguage` raise no event (probe): they left
+    `BUILTINS_RAISING_PLATFORM_EVENTS` and are classed as their kind's in-memory settings. The
+    write-transaction class of `Record.SetFilter` is unchanged.
+  - The subscribers of one raised EVENT are siblings, as a table event's are: a write one
+    subscriber leaves may be pending at another's `Commit` (transaction spans, order unknown).
+    Two events one call may raise as alternatives (`MakeTextFilter` or `MakeDateFilter` on a
+    field of unknown type) are not. No reader binds the raising call's arguments to a
+    subscriber. A raise the call only MAY make (`MayRaise`) keeps its subscriber's effects off
+    `unconditional-on-success` in the digest.
+  - `query touches --direction up`: the solve-graph callers now include a test that reaches the
+    routine through its handler. The through-dependency list (`up.throughDependency`) does not
+    follow a handler hop yet, so a test whose ONLY path is handler -> dependency code -> routine
+    is listed nowhere (as before ENG-691). The `callers:` line of the human output still says
+    the two relations agree on local code: until ENG-714 that over-states them by this one hop.
+    ENG-714 routes the hop through the same kind- and build-checked handler binding and makes
+    the line true again, so the line (and every golden printing it) changes once. A
+    `caller_agreement_tests` fixture pins the one difference meanwhile.
+  - `alsem graph` adds the via `platformEvent` and the condition `mayRaise` (both additive; its
+    condition mask is 16 bits now; bc-dev-mcp 0.5.0 reads `conditions` as plain strings). The
+    reads facade version is 6 (`subscribed_platform_publishers`).
+  - **The call-graph histogram's totals grow where these edges exist.** It counts every
+    obligation edge (`EventFlow`, `TableEvent` and `BackgroundStart` already count), so the new
+    `TestHandler` and `PlatformEvent` edges count too: a definite edge as `resolvedSource`, a
+    may-raise edge as `conditionalResolved`. `total` (`aldump --program-call-graph-stats`,
+    `alsem graph`'s `meta.histogram`) rises by the edges added, and the real-unknown rate falls
+    by arithmetic, not by any call being resolved: the test-selection fixture's goes from 38
+    resolved of 51 to 39 of 52.
+  - Measured (`cdo-before-after` against af08cdfa5 and again against 71ddd81ea, the same moves
+    and the same fingerprints both times; `aldump --dependency-bodies-stats`):
+    - CDO and DO Cloud: the System Application's `Filter Tokens` codeunit subscribes to Filter
+      Helper Triggers' `Make*Filter` events, so a workspace `SetFilter` whose filter text the
+      call does not show gets may-raise edges: `conditionalResolved` 0 -> 106 (CDO) and 3 -> 110
+      (DO) in the workspace, `unknown` 0 -> 0. Conditional edges, so no definite answer rests on
+      them. Dependency code: +2,939 `conditionalResolved` and +408 `resolvedSource` (definite
+      edges such as `Round(x)`), `unknown` 0 -> 0 on both.
+    - Findings at `--scope primary`: unchanged (CDO 2,138, DO 2,187, DO Test 453).
+    - Findings at `--scope all` (all in dependency code), CDO 31,216 -> 31,224 and DO 31,189 ->
+      31,197: `d14-dead-routine` +7 on CDO and DO, routines nothing loaded calls in System
+      Application codeunits the new edges now demand (Filter Tokens, Auto Format and its
+      implementation, Amount Auto Format, My Records Filter Sub). Master already reports 18,852
+      of its 18,933 CDO `d14` findings in dependency code for the same reason; ENG-728 tracks
+      it. `d44-event-multi-subscriber-overlap` +1 net: two new subscriber pairs on table 313,
+      one on `OnAfterLogin` and one on `OnCompanyOpenCompleted`, from the subscribers' wider
+      reach through the new edges. One `OnAfterLogin` finding (Core, table 6225382) drops out
+      under d44's per-event cap of 32: master had exactly 32 on that event, and the new one
+      sorts ahead of it.
+    - `GlobalLanguage` (13 sites on CDO and DO, 14 on DO Test) and `WindowsLanguage` (10 on DO
+      Test): no pending-writes finding moved.
+    - DO Test (loaded without its dependencies): `total` and `resolvedSource` +156, one
+      `TestHandler` edge per bound handler; `unknown` 8,393 unchanged, real-unknown rate 0.3614
+      -> 0.3590 by arithmetic. Its 156 tests with `HandlerFunctions` name 97 handlers, none of
+      which writes a record; in a sample of three, `digest` now visits the handler (1-2 more
+      routines) and lists the handler's own unresolved calls, with the effects unchanged.
+    - Speed (`cdo-speed`, CDO, against 71ddd81ea): PASS; instructions x1.0019 (model build) and
+      x0.9980 (round total); peak memory x1.000.
+  - Two faults the CDO pre-submit caught, fixed before landing: the model adapter counted a
+    platform-event subscriber outside a single-app model (a dependency's) as a lost route (318
+    on CDO); it is now counted apart, and a workspace subscriber missing from the model stays a
+    loss. And a crossing from a `Rec.SetFilter` raise (keyed by its record operation) printed
+    `entered at` with no place in explain and digest, while the counts counted it; the digest
+    now places it at the operation.
+  - CDO's `explain`, `query effects` and `digest` answers for IssueReminder and RunReportID
+    (`output_cdo` goldens) move by counts only, plus one effect type, from the new conditional
+    crossings into the System App's `Filter Tokens Impl.` (`DoMake*Filter`, reached from
+    workspace `SetFilter` calls whose filter text is unseen) and into CTS-CDN code: dependency
+    routines entered 47 -> 52 at 55 -> 68 calls (IssueReminder), UI places 19 -> 35 and error
+    places 292 -> 304, all beyond those dependency routines; `SendNetworkDocument` gains
+    `UI_MESSAGE`. The "not raised" count of try calls' write-refusal errors drops 11 -> 9:
+    two try calls now may reach code that writes, so their write-refusal error may be raised.
+    The digest core budget rises 820,000 -> 840,000 bytes (IssueReminder 817,815 -> 831,513)
+    and round-2 c25's 391,000 -> 398,000 (394,082).
+
+### Changed (ENG-659: a maybe-absent procedure and its other reading are both on the edge)
+
+- ENG-662 read a page, report or table procedure that may be absent from the call's build (its
+  file sets its own `#define` and the procedure sits under an `#if` the call does not imply) beside
+  another reading as ONE unknown (`buildUnsure`). Where the other reading is a known route, the edge
+  now carries every reading, each `someBuilds` (ENG-707's `mark_two_readings`), on an `Exact` edge
+  (`conditionalResolved`, was `unknown`):
+  - a page's or report's member call: the procedure and the object's instance method
+    (`P.SetTableView(R)`);
+  - `this.X()`: the procedure and the extension base's procedure; else the object's instance
+    method, or a table's Record method. A base procedure that may be absent too adds the platform
+    method as a third reading;
+  - the own table extension against one other candidate (a member call or, through the implicit
+    `Rec`, a bare call).
+  A run method keeps `buildUnsure` (its start is weighed apart). Bare calls stay unknown: ENG-706.
+- `prove`, `explain`, `digest` and `query` answers do not move: the model reads a multi-route edge as
+  ambiguous (unknown), as for ENG-173's record pairs. The call graph, `alsem graph` (the procedure
+  `OverApprox` with `someBuilds`) and graphify (every reading) gain the procedures.
+- **Fixed, pre-existing on master:** `this.X()` in a page or report extension never had the page's or
+  report's instance method as the other reading, so a maybe-absent own procedure read as the one
+  definite target where two readings exist. The extension's `this` is now its page's or report's
+  instance.
+- A background start is no longer read from one reading of two: the resolver's `bg_start` and the
+  model's `background_start` take only routes that fire by default (a page procedure named
+  `EnqueueBackgroundTask` beside the platform's, a pair ENG-659 makes, gave a definite start).
+- **Fixed, a call read as a value without parentheses** (`exit(P.Editable)`, `exit(E.GetFilters)`)
+  whose two readings are a user procedure and the platform method kept its edge only if its routes
+  carried `buildUnsure` or were all user routines: a two-reading edge failed both, so the call was
+  dropped as a value read, and the procedure's effects with it (a `no` could be false). ENG-659's
+  pairs made this reachable for pages and reports; ENG-173's record pairs (a table procedure beside
+  the platform record method) had the same hole on master. A parenless site whose routes hold a user
+  procedure is now kept as the call it is.
+- Tests: `cli_eng662_unsure_alone`'s `a_maybe_absent_procedure_and_its_other_reading_are_both_on_the_edge`
+  (graphify's targets for ten call shapes, each guard with a break) and
+  `cli_eng707_two_readings`'s `a_parenless_two_reading_call_stays_a_call`; ENG-662's rows keep their
+  answers.
+- Measured against 3988ca752, on CDO and DO: no `buildUnsure` site exists there (unknown 0 before and
+  after), so nothing moved: findings (CDO 2138 primary, 31216 all; DO 2187, 31189), 0 fingerprints,
+  dependency bodies and `alsem events table` unchanged, and `alsem graph` byte-identical on CDO, DO
+  and DO's test apps (re-run on the final head, with the parenless fix). The fixtures are the only
+  evidence the lift works. cdo-speed PASS on the final head: instructions x0.9983 for the build and
+  x0.9988 for the round total; peak memory 6852 to 6768 MiB. (A first run read x1.0288 for the
+  build: the member-call site built the platform method's id for every page/report member call; it
+  now tests the cheap guards first.)
+- Carded: ENG-706 (bare calls; also the model-side start guard's pin and sibling extensions for
+  `this.X()`), ENG-710 (the platform method paired by name, not arity or types), ENG-711 (`this.X()`
+  in a table skips ENG-173's platform fit).
+
+### Changed (ENG-709: G34 answers a finished evaluation again from its value)
+
+- The RecordRef flow (G34) evaluates a routine under concrete inputs, memoized per key, within
+  a budget of 200,000 nested evaluations per top-level evaluation. On CDO five evaluations
+  spent the whole budget re-evaluating about 100 finished keys, at every call site and on every
+  pass of their callers, and the budget cut the rest to "anything". Now a nested call returns a
+  key's value without evaluating it again when the key finished in this round with no read of
+  a value still being computed below it ("clean"): every value it read was finished, so a new
+  evaluation computes the same.
+- A top-level evaluation runs with that reuse first. If the run cut anything (depth or budget)
+  or did not settle, it stops at the first cut and the key is evaluated as before, without
+  reuse, from a fresh state, and that answer is used. A run with no cut is the least fixed point
+  of the routine's equations (ENG-695 made each pass's reads fresh), so its answer equals or is
+  inside the earlier one, which added the cuts' "anything".
+- Two guards act as a pair: a key that read an unfinished value is not clean, and the clean set
+  is emptied each round. Either alone is redundant given the other; dropping both reuses a
+  round-1 value a later round grows (a test pins that; each single break stays green).
+- Tests: a 12-frame ladder under a test budget of 1,000 (exact with reuse, cut without), a
+  depth chain whose reuse run differs from the earlier answer and must fall back to it, and a
+  recursion whose second round must evaluate a reused key again, each with discrimination
+  proofs. The budget seam and counters are test-only.
+- Measured on CDO and DO (an uncommitted probe that dumped every G34 evaluation key and answer,
+  counted the reach searches past `STATE_CAP` and the fallbacks; the same probe code on both
+  sides): the 35 ENG-695 commands once per side and prove five times on the five
+  budget-exhausted chain routines. Every key's answer is equal base against head (CDO 106 keys,
+  DO 107, about 5,000 samples a side, none varying), the commands' outputs are byte-identical
+  (60 of 60 on each workspace), no search reached `STATE_CAP` on either side, and no evaluation
+  fell back: the five chain evaluations now finish within the budget, and their answers are the
+  ones the cut gave. The chain routines' proves (median of five, `instructions:u`):
+  instructions x0.600 to x0.603 for RunReport, RunReportID and RunReportSelection, x0.650 for
+  DocHandle and x0.740 for the Auto-Send Runner's OnRun on CDO (DO: x0.599 to x0.742). Wall time
+  from an untimed run, indicative only: x0.64 to x0.77. `cdo-before-after` (CDO and DO, against
+  73692f3ea): no finding, fingerprint or call-graph number moved, and
+  `--dependency-bodies-stats` is byte-identical. `cdo-speed` (CDO, the Snapdragon, one run):
+  PASS; instructions x0.224 for the round's prove calls and x0.267 for the round total, x1.0026
+  for the model build; peak memory x0.998. It labels the prove rows CPI (cycles per
+  instruction x1.66): the work removed was repeated evaluation of finished keys, which ran at a
+  high instruction rate, so what remains costs more cycles per instruction.
+
+### Fixed (TLS-397: `cdo-gate --skip-proven` refuses when it cannot list the keyed scripts)
+
+- **The keyed scripts in the skip key.** `pass_in` builds the list of scripts the key holds by
+  content, and never checked that step. If it failed, the list was empty: those scripts were keyed
+  by name only, and the run still recorded. A later run under the same fault could then skip a
+  phase after one of them changed. A failure now means no skip and no record ("the keyed script
+  list failed"). This tightens the skip; it never skips more. `pass_keyed_paths` builds the same list unchecked,
+  but it only counts the changed paths for the "ran under --skip-proven" line; it is not in the
+  key, so it stays as it is.
+- **Tests for the refusal paths.** One fault-injection test each, with a stub that fails only on
+  the call it targets: the tree listing (`git ls-tree`, which `set -o pipefail` already
+  checked), the keyed-script list, the tracked-symlink listing and count (TLS-384), the start-up
+  environment scan, and an inherited `nocasematch` (`BASHOPTS`) against the exact-name rule. Each
+  run must skip nothing, give the reason, and write no record. Before, no test pinned these paths.
+
 ### Fixed (ENG-707: a two-reading call's routes are no definite run)
 
 - A call that a table's procedure and the platform record method of its name may both take
