@@ -1739,6 +1739,247 @@ fn failed_recheck_store_still_fails() {
     );
 }
 
+/// ⟨TLS-404⟩ The mkdir stub plants `pass/<name>` as an EMPTY regular file the gate
+/// cannot write (mode 0444; the tests do not run as root, and a root run fails the
+/// callers' "the store failed" precondition loudly). A write to it fails and leaves
+/// it empty and readable. The run folder it planted in goes to [`run_dir_file`].
+fn plant_ro_file_in_pass(fx: &Fx, name: &str) {
+    let bin = fx.root.join("stub/bin");
+    let mkdir = real("mkdir", &bin);
+    exe(
+        &bin.join("mkdir"),
+        &format!(
+            "#!/bin/sh\n'{m}' \"$@\" || exit\n\
+             if [ \"$1\" = -p ] && [ $# -eq 2 ]; then\n\
+             case \"$2\" in */cdo-gate-logs/*/pass) [ -e \"$2/{name}\" ] || \
+             {{ : >\"$2/{name}\" && chmod 444 \"$2/{name}\" && \
+             printf '%s\\n' \"${{2%/pass}}\" >'{d}'; }} ;; esac; fi\n",
+            m = mkdir.display(),
+            d = run_dir_file(fx).display()
+        ),
+    );
+}
+
+/// Where `plant_ro_file_in_pass` writes the run folder it planted in.
+fn run_dir_file(fx: &Fx) -> PathBuf {
+    fx.root.join("stub/run-dir")
+}
+
+/// The moved skip run of `moved_skip_run`, whose end revalidation store fails and
+/// leaves an EMPTY `pass/recheck`, which a replay reads as "nothing moved".
+fn moved_skip_run_empty_recheck(fx: &Fx, extra_act: &str) -> Run {
+    plant_ro_file_in_pass(fx, "recheck");
+    fx.set_exe("lib", "stub lib v2\n");
+    let act = format!(
+        "echo z >> '{}'; {extra_act}",
+        fx.repo().join("src/x.rs").display()
+    );
+    let r = fx.gate(
+        &["--skip-proven"],
+        &[("STUB_ON", "--exact"), ("STUB_DO", &act)],
+    );
+    assert_eq!(
+        r.skipped().len(),
+        5,
+        "precondition, five skipped: {}",
+        r.text
+    );
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    assert!(r.text.contains(MOVED), "{}", r.text);
+    assert!(
+        r.text.contains("cannot store the end revalidation"),
+        "precondition, the store failed (not root?): {}",
+        r.text
+    );
+    let recheck = r.logs().join("pass/recheck");
+    assert!(
+        recheck.is_file() && std::fs::metadata(&recheck).unwrap().len() == 0,
+        "precondition, an empty regular pass/recheck: {}",
+        r.text
+    );
+    r
+}
+
+/// ⟨TLS-404⟩ 2a. The twin of `failed_recheck_store_still_fails` whose failed store
+/// leaves an EMPTY regular file: the replay reads it as "nothing moved", so only the
+/// kept marker stops a PASS. Proof: `keep_marker=1` dropped -> red (replay PASS).
+#[test]
+fn empty_recheck_store_still_fails_its_replay() {
+    let fx = Fx::new();
+    fx.record();
+    let r = moved_skip_run_empty_recheck(&fx, ":");
+    let again = replay(&fx, &r.logs());
+    assert_eq!(again.code, Some(1), "{}", again.text);
+    assert!(
+        again.text.contains("was not stored: not judged"),
+        "{}",
+        again.text
+    );
+}
+
+/// ⟨TLS-404⟩ 1. On a system that does not count memory kills (`uname -s` stubbed
+/// to Darwin), a moved run that skipped, whose end revalidation store fails AND
+/// whose late marker write (`keep_marker`) fails too, still replays as a FAIL: the
+/// "not judged" marker written at the start stays. The last phase makes the late
+/// write fail either way, in the exact run folder the mkdir stub recorded: the
+/// marker read-only when it is there, else a dangling symlink in its place (no
+/// file, as on master; the replay tests `-e`, which a dangling link fails). The
+/// replay must show the START marker's own text: had the late write succeeded, it
+/// would say "was not stored" instead. On master's script the replay PASSed (no
+/// marker was ever written off Linux). Proof: the new start write dropped -> red.
+#[test]
+fn non_linux_replay_keeps_not_judged() {
+    let fx = Fx::new();
+    let bin = fx.root.join("stub/bin");
+    let real_uname = real("uname", &bin);
+    exe(
+        &bin.join("uname"),
+        &format!(
+            "#!/bin/sh\n[ \"$*\" = -s ] && {{ echo Darwin; exit 0; }}\nexec '{u}' \"$@\"\n",
+            u = real_uname.display()
+        ),
+    );
+    // (Opus r1) A clean non-Linux run still removes the start marker and replays as a PASS.
+    let rec = fx.gate(&[], &[]).ok();
+    assert!(rec.text.contains(": 6 phase(s)"), "{}", rec.text);
+    assert!(
+        !rec.logs().join("memory-kill").exists(),
+        "a clean end removes the marker: {}",
+        rec.text
+    );
+    assert_eq!(replay(&fx, &rec.logs()).code, Some(0), "{}", rec.text);
+    let fault = format!(
+        "d=$(cat '{}'); if [ -e \"$d/memory-kill\" ]; then chmod 444 \"$d/memory-kill\"; \
+         else ln -s /nonexistent/memory-kill \"$d/memory-kill\"; fi",
+        run_dir_file(&fx).display()
+    );
+    let r = moved_skip_run_empty_recheck(&fx, &fault);
+    assert!(
+        r.text
+            .contains("memory kills not checked: this system doesn't count them"),
+        "precondition, the non-Linux path: {}",
+        r.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(run_dir_file(&fx))
+            .unwrap()
+            .trim_end(),
+        r.logs().to_str().unwrap(),
+        "precondition, the fault hit this run's folder: {}",
+        r.text
+    );
+    // ⟨TLS-407⟩ The start marker itself, byte for byte (the replay prints the same
+    // text for an empty or unreadable marker, so its line alone proves less).
+    assert_eq!(
+        std::fs::read_to_string(r.logs().join("memory-kill")).unwrap_or_default(),
+        "cdo-gate: FAIL: this run did not reach its end, or has no final count of memory \
+         kills: not judged. Re-run it.\n",
+        "the start marker, unchanged: {}",
+        r.text
+    );
+    let again = replay(&fx, &r.logs());
+    assert_eq!(again.code, Some(1), "{}", again.text);
+    assert!(
+        again
+            .text
+            .contains("this run did not reach its end, or has no final count"),
+        "the start marker's text (the late write failed): {}",
+        again.text
+    );
+}
+
+/// ⟨TLS-406⟩ A run with a speed phase whose `speed.status` is never written (here a
+/// directory stands where it goes, so run_phase's write fails) FAILs live with speed
+/// "missing", and its `--summary=` replay FAILs the same way: the run recorded at its
+/// start that it has a speed phase (`speed.required`). On master's script the replay
+/// left speed out of its phases (it went by speed.status alone) and said PASS.
+/// x86-64 (`on_host`) needs no timed-hosts entry; the stub cdo-speed builds nothing.
+/// Proof: the replay's `speed.required` read dropped -> red.
+#[test]
+fn lost_speed_status_still_fails_its_replay() {
+    let fx = Fx::new();
+    let r = speed_lane_run(&fx);
+    let missing = |text: &str| {
+        text.lines()
+            .any(|l| l.starts_with("cdo-gate:   speed ") && l.contains("FAILED (missing)"))
+    };
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    assert!(missing(&r.text), "the live run: {}", r.text);
+    assert!(
+        r.logs().join("speed.status").is_dir(),
+        "precondition, the status write failed: {}",
+        r.text
+    );
+    let again = replay(&fx, &r.logs());
+    assert_eq!(again.code, Some(1), "{}", again.text);
+    assert!(missing(&again.text), "the replay: {}", again.text);
+}
+
+/// ⟨TLS-406⟩ A gate run with a speed phase, on x86-64 (`on_host`: no timed-hosts
+/// entry needed), on a lane branch with a product edit (so TLS-20 keeps the phase).
+/// The stub cdo-speed logs each call to `speed-calls` and builds nothing; its timing
+/// call plants a directory where `speed.status` goes, so run_phase's write fails.
+fn speed_lane_run(fx: &Fx) -> Run {
+    let repo = fx.repo();
+    exe(
+        &repo.join("scripts/cdo-speed"),
+        "#!/bin/bash\n\
+         echo \"$*\" >>\"$STUB_FX/speed-calls\"\n\
+         case \" $* \" in *' --build-only '*) exit 0 ;; esac\n\
+         while [ $# -gt 0 ] && [ \"$1\" != --out ]; do shift; done\n\
+         [ $# -ge 2 ] || { echo \"stub cdo-speed: no --out\" >&2; exit 9; }\n\
+         mkdir -p \"$2\" \"$(dirname \"$2\")/speed.status\"\n\
+         echo \"cdo-speed: PASS\"\n",
+    );
+    commit(&repo, "stub cdo-speed");
+    crate::git::run(&repo, &["checkout", "-qb", "lane"]);
+    fx.edit("src/x.rs", "// product\n");
+    fx.run_on(Some("x86_64"), &repo, &fx.cdo().join("Cloud"), &[], &[])
+}
+
+/// ⟨TLS-406⟩ (sol r1) A run that cannot record its speed phase refuses before
+/// either build (a directory planted at `speed.required` when the run makes its
+/// `pass` folder), and its replay FAILs as "not judged": the refusal comes after
+/// oom_start, so the marker stays. Proofs: the refusal dropped -> red (the run
+/// builds); the write moved after the builds -> red (a build was called).
+#[test]
+fn unwritable_speed_required_refuses_before_any_build() {
+    let fx = Fx::new();
+    let bin = fx.root.join("stub/bin");
+    let mkdir = real("mkdir", &bin);
+    exe(
+        &bin.join("mkdir"),
+        &format!(
+            "#!/bin/sh\n'{m}' \"$@\" || exit\n\
+             if [ \"$1\" = -p ] && [ $# -eq 2 ]; then\n\
+             case \"$2\" in */cdo-gate-logs/*/pass) '{m}' -p \"${{2%/pass}}/speed.required\" ;; esac; fi\n",
+            m = mkdir.display()
+        ),
+    );
+    fx.reset_calls();
+    let r = speed_lane_run(&fx);
+    assert_eq!(r.code, Some(1), "{}", r.text);
+    assert!(
+        r.text.contains("cannot write") && r.text.contains("speed.required; nothing was built"),
+        "{}",
+        r.text
+    );
+    assert!(
+        !fx.calls().contains("--no-run"),
+        "no test build: {}",
+        r.text
+    );
+    let speed_calls = std::fs::read_to_string(fx.root.join("speed-calls")).unwrap_or_default();
+    assert!(
+        !speed_calls.contains("--build-only"),
+        "no speed build: {speed_calls}\n{}",
+        r.text
+    );
+    let again = replay(&fx, &r.logs());
+    assert_eq!(again.code, Some(1), "{}", again.text);
+    assert!(again.text.contains("not judged"), "{}", again.text);
+}
+
 /// ⟨TLS-401⟩ 2b (Opus r1 P1). A recheck whose cargo listing cannot be written at
 /// the end is no "nothing moved": `pass_listing` set no reason, so the recheck
 /// printed an empty line, which `$(…)` read as nothing. A run that skipped then
@@ -1833,6 +2074,39 @@ fn malformed_key_runs_every_phase() {
              t=$(mktemp) || exit 1\ncat >\"$t\"\n\
              if [ \"$(head -c 3 \"$t\")\" = in= ]; then echo 'abc  -'; rc=0;\n\
              else '{s}' <\"$t\"; rc=$?; fi\nrm -f \"$t\"\nexit $rc\n",
+            s = real_sum.display()
+        ),
+    );
+    let r = fx.skip(&[]);
+    assert!(r.skipped().is_empty(), "{}", r.text);
+    for p in PHASES {
+        assert_eq!(
+            r.why(p).as_deref(),
+            Some("no ctx: cannot make or write the phase key"),
+            "{p}: {}",
+            r.text
+        );
+    }
+}
+
+/// ⟨TLS-404⟩ 2b. A phase key whose hash prints a whole, correct digest but exits
+/// nonzero gives every phase no ctx too: a failed hash is no key. The stub
+/// `sha256sum` hashes the key's input (it starts `in=`) for real and exits 1; every
+/// other hash is real. Proof: the status check (`! key=$(pass_sha …) ||`) dropped
+/// -> red (the phases skip on the digest).
+#[test]
+fn failed_key_hash_runs_every_phase() {
+    let fx = Fx::new();
+    fx.record();
+    let bin = fx.root.join("stub/bin");
+    let real_sum = real("sha256sum", &bin);
+    exe(
+        &bin.join("sha256sum"),
+        &format!(
+            "#!/bin/sh\n[ $# -eq 0 ] || exec '{s}' \"$@\"\n\
+             t=$(mktemp) || exit 1\ncat >\"$t\"\n\
+             '{s}' <\"$t\"; rc=$?\n\
+             if [ \"$(head -c 3 \"$t\")\" = in= ]; then rc=1; fi\nrm -f \"$t\"\nexit $rc\n",
             s = real_sum.display()
         ),
     );
@@ -2234,38 +2508,91 @@ fn tmpdir_in_workspace(fx: &Fx) -> String {
     t.display().to_string()
 }
 
-/// ⟨TLS-402⟩ 3. A `TMPDIR` inside the CDO workspace no longer stops a clean
-/// run from recording: the gate's own temp files go in its run folder. On
-/// master they moved the workspace's ctime, so the walk refused. Red on master's
-/// script (no record); the guard is the move itself.
+/// ⟨TLS-405⟩ A `TMPDIR` inside a folder the ctime walk visits (the CDO workspace's
+/// git top or the grammar clone, also through a symlink) records nothing, and the
+/// run says why up front; the run itself passes. This reverses TLS-402's
+/// `tmpdir_in_workspace_still_records`: that held only with stub phases. A real run
+/// writes there through bash (a here-string over ~64 KiB, such as the checkout's
+/// `git ls-tree` listing), cargo, rustc and the tests, so the walk would refuse at
+/// the end anyway. Controls: a TMPDIR outside both, one beside the workspace's top
+/// sharing its name as a prefix (`cdo-tmp`), and one in the grammar clone's `.git`
+/// (which the walk prunes; sol r1) still record; `.github` beside it does not
+/// (Opus r1), nor a relative TMPDIR. Red on master's script (it recorded).
+/// Proofs: the check dropped from pass_prepare -> red; the prefix match without
+/// its slash -> red (cdo-tmp); the `.git` exception dropped -> red; the `.git`
+/// exception without its slash -> red (.github); the relative check dropped -> red.
 #[test]
-fn tmpdir_in_workspace_still_records() {
+fn tmpdir_in_a_walked_folder_records_nothing() {
     let fx = Fx::new();
-    let t = tmpdir_in_workspace(&fx);
-    let r = fx.gate(&[], &[("TMPDIR", &t)]);
-    assert!(r.text.contains(": 6 phase(s)"), "{}", r.text);
-    assert_eq!(fx.records().len(), 6, "{}", r.text);
-}
-
-/// ⟨TLS-402⟩ 4. The other side of 3: with that `TMPDIR`, a real change in the
-/// workspace during the run (a tracked file touched: same content, so only its
-/// ctime tells) still voids the record. Proof: the walk's workspace root
-/// dropped -> red (it records).
-#[test]
-fn tmpdir_in_workspace_edit_still_voids() {
-    let fx = Fx::new();
-    let t = tmpdir_in_workspace(&fx);
-    let act = format!("touch '{}'", fx.cdo().join("Cloud/x.al").display());
-    let r = fx.gate(
-        &[],
-        &[("TMPDIR", &t), ("STUB_ON", "--exact"), ("STUB_DO", &act)],
-    );
-    assert!(fx.records().is_empty(), "recorded: {}", r.text);
+    let ws = tmpdir_in_workspace(&fx);
+    let grammar = fx.grammar().join("tmp");
+    std::fs::create_dir_all(&grammar).unwrap();
+    let link = fx.root.join("tmp-link");
+    std::os::unix::fs::symlink(&ws, &link).unwrap();
+    // (Opus r1) `.github` shares `.git`'s name as a prefix but is walked.
+    let github = fx.grammar().join(".github/tmp");
+    std::fs::create_dir_all(&github).unwrap();
+    let inside = [
+        (ws, "the CDO workspace"),
+        (grammar.display().to_string(), "the grammar clone"),
+        (link.display().to_string(), "the CDO workspace"),
+        (github.display().to_string(), "the grammar clone"),
+    ];
+    for (t, name) in inside {
+        let r = fx.gate(&[], &[("TMPDIR", &t)]).ok();
+        assert!(fx.records().is_empty(), "{t}: recorded: {}", r.text);
+        let why = format!("no pass record can be written: TMPDIR ({t}) is inside {name}");
+        assert!(r.text.contains(&why), "{t}: {}", r.text);
+    }
+    // (Opus r1) A relative TMPDIR names another folder in each process: no record.
+    let r = fx.gate(&[], &[("TMPDIR", "tmp")]).ok();
+    assert!(fx.records().is_empty(), "relative: recorded: {}", r.text);
     assert!(
-        r.text.contains("ctime walk: ") && r.text.contains("Cloud/x.al changed during the run"),
+        r.text
+            .contains("no pass record can be written: TMPDIR (tmp) is relative"),
         "{}",
         r.text
     );
+    for t in [
+        fx.root.join("tmp-out"),
+        fx.root.join("cdo-tmp"),
+        fx.grammar().join(".git/tmp"),
+    ] {
+        std::fs::create_dir_all(&t).unwrap();
+        let t = t.display().to_string();
+        // TMPDIR is keyed (pass_keyed_env), so each control adds 6 records of its own.
+        let before = fx.records().len();
+        let r = fx.gate(&[], &[("TMPDIR", &t)]).ok();
+        assert!(r.text.contains(": 6 phase(s)"), "{t}: {}", r.text);
+        assert_eq!(fx.records().len(), before + 6, "{t}: {}", r.text);
+    }
+}
+
+/// ⟨TLS-405⟩ (sol r1) Nor does such a TMPDIR skip: a symlinked TMPDIR records the
+/// phases while it points outside; then, with the same keyed value, it points into
+/// the workspace, and a `--skip-proven` run skips nothing and says why. On master's
+/// script that run skipped (the key holds TMPDIR's value, not where it points).
+/// Proof: the check dropped from pass_prepare -> red (it skips).
+#[test]
+fn tmpdir_in_a_walked_folder_skips_nothing() {
+    let fx = Fx::new();
+    let out = fx.root.join("tmp-out");
+    std::fs::create_dir_all(&out).unwrap();
+    let link = fx.root.join("tmp-link");
+    std::os::unix::fs::symlink(&out, &link).unwrap();
+    let t = link.display().to_string();
+    let r = fx.gate(&[], &[("TMPDIR", &t)]).ok();
+    assert!(
+        r.text.contains(": 6 phase(s)"),
+        "precondition, recorded: {}",
+        r.text
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(tmpdir_in_workspace(&fx), &link).unwrap();
+    let r = fx.skip(&[("TMPDIR", &t)]);
+    assert!(!r.text.contains("skipped as proven"), "skipped: {}", r.text);
+    let why = format!("TMPDIR ({t}) is inside the CDO workspace");
+    assert!(r.text.contains(&why), "{}", r.text);
 }
 
 /// Section 10: the command is keyed at the phase's start, without the layout: a

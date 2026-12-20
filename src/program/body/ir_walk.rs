@@ -1174,6 +1174,7 @@ impl<'a> SpineCtx<'a> {
             loop_type: loop_type.to_string(),
             source_anchor,
             exhausting_advance: None,
+            condition_ops: Vec::new(),
         });
         self.loop_count += 1;
         self.cur_loops.push(n);
@@ -1453,6 +1454,12 @@ impl<'a> SpineCtx<'a> {
                             lhs_text,
                             rhs_text,
                             ternary_leaf,
+                            rhs_string_literal: match &self.file.ir.expr(leaf).kind {
+                                ExprKind::Literal(al_syntax::ir::Literal::Text(s)) => {
+                                    al_syntax::ir::al_string_literal_text(s)
+                                }
+                                _ => None,
+                            },
                         });
                     }
                 }
@@ -1514,9 +1521,15 @@ impl<'a> SpineCtx<'a> {
             While { cond, body } => {
                 let sa = self.anchor(&st.origin);
                 self.collect_cond_idents(*cond, "while", &sa);
+                let loop_ix = self.loops.len();
                 self.enter_loop("while", &st.origin);
                 self.note_tested(*cond);
+                let ops_before = self.record_operations.len();
                 self.walk_expr(*cond);
+                self.loops[loop_ix].condition_ops = self.record_operations[ops_before..]
+                    .iter()
+                    .map(|o| o.id.clone())
+                    .collect();
                 self.walk_block(*body);
                 self.cur_loops.pop();
             }

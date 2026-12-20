@@ -393,6 +393,34 @@
               "shortDescription": {
                 "text": "Write skips a check most other writers of the field apply"
               }
+            },
+            {
+              "id": "d66-hard-coded-related-value",
+              "name": "HardCodedRelatedValue",
+              "shortDescription": {
+                "text": "Literal value for a field related to another table or list"
+              }
+            },
+            {
+              "id": "d68-existence-check-reads-row",
+              "name": "ExistenceCheckReadsRow",
+              "shortDescription": {
+                "text": "FindFirst/FindSet used only to test existence; use IsEmpty"
+              }
+            },
+            {
+              "id": "d69-findfirst-before-next-loop",
+              "name": "FindFirstBeforeNextLoop",
+              "shortDescription": {
+                "text": "Next() loop started with FindFirst; use FindSet"
+              }
+            },
+            {
+              "id": "d70-hard-coded-object-id",
+              "name": "HardCodedObjectId",
+              "shortDescription": {
+                "text": "Object named by its number instead of by name"
+              }
             }
           ]
         }

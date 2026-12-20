@@ -268,6 +268,16 @@ pub struct AbiField {
     /// The `CalcFormula` property text from `SymbolReference.json` (a
     /// FlowField's formula), `None` when the symbols carry none.
     pub calc_formula: Option<String>,
+    /// ENG-741: the `TableRelation` property text, `None` when the symbols
+    /// carry none.
+    pub table_relation: Option<String>,
+    /// ENG-741: an Option field's members, from `TypeDefinition.OptionMembers`
+    /// (each trimmed, a blank as `""`), else the `OptionMembers` property split
+    /// by `al_syntax::ir::split_option_members`; empty for any other field.
+    pub option_members: Vec<String>,
+    /// ENG-741: the `OptionCaption` property split at `,` (each trimmed);
+    /// empty when the symbols carry none.
+    pub option_captions: Vec<String>,
     /// ENG-163 (Fable r16): the symbols' `Access` property, lowercased, when
     /// not `Public` (`workspace::access_of`).
     pub access: Option<String>,
@@ -278,6 +288,10 @@ pub struct AbiField {
 pub struct AbiKey {
     pub name: String,
     pub field_names: Vec<String>,
+    /// ENG-750: false when the key's `Enabled` property reads `"0"`/`"false"`
+    /// (any case); absent or any other value = enabled. Disabled keys are kept
+    /// here; consumers decide (the model keeps only enabled ones).
+    pub enabled: bool,
 }
 
 /// An ABI object — codeunit/page/table/etc.
@@ -331,6 +345,9 @@ pub struct AbiObject {
     /// `Namespaces[]` nodes holding it, joined with `.` (`""`: at the root,
     /// the global namespace). `None` only where no symbol file was read.
     pub namespace: Option<String>,
+    /// ENG-741: an `EnumTypes` or `EnumExtensionTypes` entry's `Values`, in
+    /// order ([`enum_values_of`]); empty for every other object.
+    pub enum_values: Vec<crate::program::model::workspace::ModelEnumValue>,
 }
 
 /// A page's `Editable` / `InsertAllowed` / `ModifyAllowed` / `DeleteAllowed` /
@@ -478,6 +495,11 @@ struct RawTypeDef {
     /// An array's dimensions (`array[12] of Text` → `[12]`).
     #[serde(rename = "ArrayDimensions")]
     array_dimensions: Option<Vec<i64>>,
+    /// An Option field's members, one string each (ENG-741: preferred to the
+    /// `OptionMembers` property, whose unquoted comma text cannot carry a
+    /// member holding a comma).
+    #[serde(rename = "OptionMembers")]
+    option_members: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -536,6 +558,8 @@ struct RawKey {
     name: Option<String>,
     #[serde(rename = "FieldNames")]
     field_names: Option<Vec<String>>,
+    #[serde(rename = "Properties")]
+    properties: Option<Vec<RawProperty>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -587,6 +611,44 @@ struct RawObject {
     /// read (an extension of the object sees them).
     #[serde(rename = "Variables")]
     variables: Option<Vec<RawVariable>>,
+    /// ENG-741: an enum's (or enum extension's) values.
+    #[serde(rename = "Values")]
+    values: Option<Vec<RawEnumValue>>,
+}
+
+/// ENG-741: one `Values[]` entry of an `EnumTypes` / `EnumExtensionTypes`
+/// object (Base Application 28.1: `{Name, Ordinal, Properties}`, `Ordinal`
+/// absent for 0, the caption a `Caption` property).
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RawEnumValue {
+    #[serde(rename = "Name")]
+    name: Option<String>,
+    #[serde(rename = "Ordinal")]
+    ordinal: Option<i64>,
+    #[serde(rename = "Properties")]
+    properties: Option<Vec<RawProperty>>,
+}
+
+/// ENG-741: an enum object's values: name, ordinal (absent: 0) and `Caption`.
+fn enum_values_of(o: &RawObject) -> Vec<crate::program::model::workspace::ModelEnumValue> {
+    o.values
+        .iter()
+        .flatten()
+        .map(|v| crate::program::model::workspace::ModelEnumValue {
+            name: v.name.clone().unwrap_or_default(),
+            ordinal: Some(v.ordinal.unwrap_or(0)),
+            caption: v
+                .properties
+                .iter()
+                .flatten()
+                .find(|p| {
+                    p.name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_fold_identifier("caption"))
+                })
+                .and_then(|p| p.value.clone()),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1217,11 +1279,25 @@ fn parse_field(f: &RawField) -> AbiField {
         reconstruct_param_field_type(f.type_definition.as_ref());
     let mut field_class = "Normal".to_string();
     let mut calc_formula = None;
+    let mut table_relation = None;
+    let mut members_property = None;
+    let mut option_captions = Vec::new();
     let mut access = None;
     for p in f.properties.clone().unwrap_or_default().iter() {
         let name = p.name.clone().unwrap_or_default().fold_identifier();
         if name == "calcformula" {
             calc_formula = p.value.clone().filter(|v| !v.trim().is_empty());
+        }
+        if name == "tablerelation" {
+            table_relation = p.value.clone().filter(|v| !v.trim().is_empty());
+        }
+        if name == "optionmembers" {
+            members_property = p.value.clone();
+        }
+        if name == "optioncaption" {
+            option_captions = crate::program::model::workspace::split_option_captions(
+                p.value.as_deref().unwrap_or_default(),
+            );
         }
         if name == "access" {
             access =
@@ -1249,7 +1325,23 @@ fn parse_field(f: &RawField) -> AbiField {
         field_class,
         is_blob_like: blob_like(&base_token),
         calc_formula,
+        table_relation,
+        option_members: option_members_of(f.type_definition.as_ref(), members_property.as_deref()),
+        option_captions,
         access,
+    }
+}
+
+/// ENG-741: a field's Option members: the `TypeDefinition.OptionMembers`
+/// array when it holds any (one string per member, so a comma inside one is
+/// kept), else the `OptionMembers` property split. Each trimmed: a blank
+/// member (written `""` or `" "` in the array) is `""`, in place.
+fn option_members_of(td: Option<&RawTypeDef>, property: Option<&str>) -> Vec<String> {
+    match td.and_then(|t| t.option_members.as_deref()) {
+        Some(array) if !array.is_empty() => array.iter().map(|m| m.trim().to_string()).collect(),
+        _ => property
+            .map(al_syntax::ir::split_option_members)
+            .unwrap_or_default(),
     }
 }
 
@@ -1257,6 +1349,8 @@ fn parse_key(k: &RawKey) -> AbiKey {
     AbiKey {
         name: k.name.clone().unwrap_or_default(),
         field_names: k.field_names.clone().unwrap_or_default(),
+        enabled: raw_object_property(&k.properties, "Enabled").and_then(|v| abi_bool(&v))
+            != Some(false),
     }
 }
 
@@ -1692,8 +1786,16 @@ fn abi_from_sections(root: &Sections<'_>) -> SymbolReferenceAbi {
                 name: o.name.clone().unwrap_or_default(),
                 routines,
                 namespace: Some(ns),
+                enum_values: enum_values_of(&o),
                 ..Default::default()
             };
+            // ENG-741: an enum extension's base enum, as a table extension's
+            // (`TargetObject`), so its values join the base enum's set.
+            if object_type == "EnumExtension"
+                && let Some(target) = &o.target_object
+            {
+                abi_object.extends_target_name = Some(unquote_abi_name(target));
+            }
             if let Some(ifaces) = &o.implemented_interfaces {
                 abi_object.implemented_interfaces =
                     Some(ifaces.iter().map(|s| parse_abi_interface_name(s)).collect());
@@ -1938,6 +2040,43 @@ mod tests {
         assert!(!gone("Pending", "Table"), "pending is live");
         assert!(!gone("Live", "Table"), "no state is live");
         assert!(gone("Cu", "Codeunit"), "any object kind");
+    }
+
+    /// ENG-750: every key reaches the ABI in declared order, with its
+    /// `Enabled` property read (`"0"`/`"false"`, any case = disabled; absent
+    /// or another value = enabled).
+    #[test]
+    fn symbol_keys_reach_the_abi_with_their_enabled_flag() {
+        let json = r#"{"AppId":"g","Name":"D","Publisher":"p","Version":"1.0.0.0",
+            "Tables":[{"Id":18,"Name":"Customer",
+              "Fields":[{"Id":1,"Name":"No.","TypeDefinition":{"Name":"Code"}},
+                        {"Id":2,"Name":"Name","TypeDefinition":{"Name":"Text"}}],
+              "Keys":[{"Name":"Key1","FieldNames":["No."]},
+                      {"Name":"Key2","FieldNames":["Name"],"Properties":[{"Name":"Enabled","Value":"0"}]},
+                      {"Name":"Key3","FieldNames":["Name","No."],"Properties":[{"Name":"enabled","Value":"1"}]},
+                      {"Name":"Key4","FieldNames":["Name"],"Properties":[{"Name":"Enabled","Value":"FALSE"}]}]}]}"#;
+        let abi = parse_symbol_reference(json);
+        assert_eq!(abi.error, None);
+        let keys: Vec<(&str, Vec<&str>, bool)> = abi.tables[0]
+            .keys
+            .iter()
+            .map(|k| {
+                (
+                    k.name.as_str(),
+                    k.field_names.iter().map(String::as_str).collect(),
+                    k.enabled,
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("Key1", vec!["No."], true),
+                ("Key2", vec!["Name"], false),
+                ("Key3", vec!["Name", "No."], true),
+                ("Key4", vec!["Name"], false),
+            ]
+        );
     }
 
     /// ENG-163 (Fable r16): the symbols' object `Access = Internal` and a
@@ -2733,6 +2872,44 @@ mod tests {
         assert_eq!(f.data_type, "Decimal");
     }
 
+    /// ENG-741: a symbol field's `TableRelation`, Option members and captions.
+    /// The `TypeDefinition.OptionMembers` array wins over the property (here
+    /// the array keeps a member holding a comma, which the property's comma
+    /// text splits in two); with no array, or an empty one, the property is
+    /// split. A blank member (`" "` or `""`) is `""` in place.
+    #[test]
+    fn parse_field_reads_relation_and_option_members_array_first() {
+        let json = r##"{"Id":1,"Name":"Status",
+            "TypeDefinition":{"Name":"Option","OptionMembers":[" ","A, B",""]},
+            "Properties":[
+                {"Name":"OptionMembers","Value":" ,A, B,"},
+                {"Name":"OptionCaption","Value":"Blank,Ab,Empty"},
+                {"Name":"TableRelation","Value":"\"Sales Header\".\"No.\" where(\"Document Type\" = const(Order))"}
+            ]}"##;
+        let f = parse_field(&serde_json::from_str(json).unwrap());
+        assert_eq!(
+            f.option_members,
+            ["", "A, B", ""],
+            "the array, not the property"
+        );
+        assert_eq!(f.option_captions, ["Blank", "Ab", "Empty"]);
+        assert_eq!(
+            f.table_relation.as_deref(),
+            Some(r#""Sales Header"."No." where("Document Type" = const(Order))"#)
+        );
+        for td in [
+            r#""TypeDefinition":{"Name":"Option"}"#,
+            r#""TypeDefinition":{"Name":"Option","OptionMembers":[]}"#,
+        ] {
+            let json = format!(
+                r#"{{"Id":2,"Name":"Kind",{td},"Properties":[{{"Name":"OptionMembers","Value":",Table,,Report"}}]}}"#
+            );
+            let f = parse_field(&serde_json::from_str(&json).unwrap());
+            assert_eq!(f.option_members, ["", "Table", "", "Report"], "{td}");
+            assert!(f.option_captions.is_empty() && f.table_relation.is_none());
+        }
+    }
+
     /// ENG-152: a codeunit's and an enum's `ImplementedInterfaces` keep another
     /// app's `#<guid>#` (normalized) beside the bare name; a bare entry has
     /// none. Enums are read by a second loop (`BARE`).
@@ -2758,5 +2935,45 @@ mod tests {
             );
             assert_eq!(o.implemented_interface_apps, [None, guid.clone()], "{kind}");
         }
+    }
+
+    /// ENG-741: an enum's and an enum extension's `Values` (Base Application
+    /// 28.1's shape: `Ordinal` absent for 0, the caption a `Caption`
+    /// property, which a value may lack) reach `enum_values`; other objects
+    /// have none.
+    #[test]
+    fn enum_values_are_read_with_ordinals_and_captions() {
+        let json = r##"{"Codeunits":[{"Id":1,"Name":"C"}],
+            "EnumTypes":[{"Id":2,"Name":"E","Values":[
+                {"Name":" ","Properties":[{"Name":"Caption","Value":" "}]},
+                {"Name":"Open","Ordinal":1,"Properties":[{"Name":"Implementation","Value":"7"},{"Name":"Caption","Value":"Opened"}]},
+                {"Name":"Late","Ordinal":5}]}],
+            "EnumExtensionTypes":[{"Id":3,"Name":"EE","TargetObject":"E","Values":[
+                {"Name":"Extra","Ordinal":50000,"Properties":[{"Name":"Caption","Value":"Extra one"}]}]}]}"##;
+        let abi = parse_symbol_reference(json);
+        let values = |kind: &str| -> Vec<(String, Option<i64>, Option<String>)> {
+            abi.objects
+                .iter()
+                .find(|o| o.object_type == kind)
+                .unwrap_or_else(|| panic!("a {kind}"))
+                .enum_values
+                .iter()
+                .map(|v| (v.name.clone(), v.ordinal, v.caption.clone()))
+                .collect()
+        };
+        let v = |n: &str, o: i64, c: Option<&str>| (n.to_string(), Some(o), c.map(str::to_string));
+        assert_eq!(
+            values("Enum"),
+            [
+                v(" ", 0, Some(" ")),
+                v("Open", 1, Some("Opened")),
+                v("Late", 5, None)
+            ]
+        );
+        assert_eq!(
+            values("EnumExtension"),
+            [v("Extra", 50000, Some("Extra one"))]
+        );
+        assert!(values("Codeunit").is_empty());
     }
 }

@@ -121,6 +121,22 @@
 //! `CondTry -> CondPub -> OnCondInner` finding (`6aa6890212d1e0c6`) is gone (21 findings); every other
 //! fixture's record is identical (compared with that entry left out).
 //!
+//! Re-minted 2026-12-19 (ENG-720, licensed by the orchestrator): d10 fires only where a loop's own
+//! write moves its record in the loop's order (measured on BC 28.4 Linux,
+//! `/work/.al-sem/engine-notes/eng720/probe/RESULTS.md`), so 15 d10 findings on loops that change a
+//! plain, non-key field left the record: `ws-d56` 1 (`DirectModify`), `ws-d60` 13 (with one stable
+//! id, that finding's op), `ws-rollup-multi-detector` 1, with their entries in those baselines. No
+//! finding was added; every other fixture's record is byte-identical (compared with the pre-mint
+//! copy in `/work/.al-sem/engine-notes/eng720/remint/`).
+//!
+//! Re-minted 2026-12-19 (ENG-719, licensed by the orchestrator) at `4516139d5+ENG-719`: the new
+//! detector d68 (existence check never read) finds two true positives in the corpus,
+//! `ws-d3-method-stmt` `FindSetInIfCondition` (`if Customer.FindSet() then begin end;`) and
+//! `ws-statement-tree` `IfCondCall` (`if Customer.FindSet() then exit;`). Each gains that one
+//! finding, its op's stable id and its baseline entry; nothing was removed, and every other
+//! fixture's record is byte-identical (compared with the pre-mint copy
+//! `/work/.al-sem/engine-notes/eng719/record.pre.json`).
+//!
 //! A recorded string is a stable id and nothing else (`stable_id_re`), so the
 //! record cannot move for the reason the migration legitimately moves other
 //! output: internal ids and the hashes derived from them.

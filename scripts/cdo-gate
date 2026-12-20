@@ -613,8 +613,8 @@ changed_paths() {
 speed_skip_reason() {
     local list
     # $TMPDIR, not the log folder (TLS-402 sol r2): a read fault of this list
-    # skips the speed phase, so it stays where master had it; its false refusal
-    # under a $TMPDIR in a walked folder is TLS-405.
+    # skips the speed phase, so it stays where master had it. A $TMPDIR in a
+    # walked folder records nothing anyway (TLS-405, pass_tmpdir_why).
     list=$(mktemp) || return 0
     if changed_paths >"$list" && [[ -s "$list" ]] && ! product_paths '' <"$list" >/dev/null; then
         echo "diff touches no product code"
@@ -750,9 +750,9 @@ pass_grammar_dir() {
 pass_grep() {
     local t rc
     # ⟨TLS-402⟩ In this run's own log folder (under the checkout's target/, which
-    # the ctime walk does not visit; made before the run's stamp): one in a
-    # $TMPDIR inside the CDO workspace or the grammar clone moved a walked
-    # folder's ctime, a false refusal. Before the log folder exists (`logs` is
+    # the ctime walk does not visit; made before the run's stamp), so the gate's own
+    # temp file never touches a walked folder. (A $TMPDIR inside one records nothing
+    # since TLS-405: pass_tmpdir_why.) Before the log folder exists (`logs` is
     # empty until then), $TMPDIR as before.
     if [[ -n "${logs:-}" && -d "$logs" ]]; then
         t=$(mktemp "$logs/grep.XXXXXX") || return 2
@@ -1586,6 +1586,9 @@ pass_prepare() {
     [[ -z "$why" ]] || { pass_off=$why; return 0; }
     pass_listing "$logs/pass/bins" || { pass_off=$pass_fail; return 0; }
     pass_ctx "$logs/pass/ctx" || { pass_off=$pass_fail; return 0; }
+    # Fail closed (Opus r1): the check's own failure is a reason too.
+    why=$(pass_tmpdir_why) || why=${why:-"cannot check where TMPDIR is"}
+    [[ -z "$why" ]] || { pass_off=$why; return 0; }
     # ⟨TLS-376⟩ The inputs key's own refusals set pass_ikey_off, never pass_off:
     # report-only, it must never cost a TLS-232 skip or record.
     if [[ -z "${HOME:-}" ]]; then
@@ -1650,6 +1653,31 @@ pass_phase() { # <phase> <argv>...
     echo "$why" >"$logs/$name.runwhy"
     echo "cdo-gate: [$name] runs (--skip-proven): $why"
     return 1
+}
+# ⟨TLS-405⟩ Why no record can stand with this TMPDIR, or nothing: a TMPDIR (by its
+# real path) in the CDO workspace or the grammar clone, the ctime walk's roots.
+# bash writes a here-string over ~64 KiB there (the checkout's listing is far
+# over), and cargo, rustc and the tests write there, so the walk would see the
+# run's own files. Said up front, instead of a walk refusal at the end. A root's
+# top `.git` is left out, as the walk prunes it (sol r1). A relative TMPDIR names a
+# different folder in each process's working folder, so it is checked nowhere and
+# records nothing (Opus r1).
+pass_tmpdir_why() {
+    local t root name
+    if [[ -n "${TMPDIR:-}" && "$TMPDIR" != /* ]]; then
+        echo "TMPDIR ($TMPDIR) is relative: each process puts its temp files under its own working folder, so no record could stand"
+        return
+    fi
+    t=$(realpath -m -- "${TMPDIR:-/tmp}") || { echo "cannot resolve TMPDIR (${TMPDIR:-/tmp})"; return; }
+    for root in "$pass_ws_top" "$pass_grammar"; do
+        [[ "$root" == "$pass_ws_top" ]] && name="the CDO workspace" || name="the grammar clone"
+        root=$(realpath -m -- "$root") || { echo "cannot resolve $name ($root)"; return; }
+        [[ "$t" == "$root/.git" || "$t" == "$root/.git"/* ]] && continue
+        if [[ "$t" == "$root" || "$t" == "$root"/* ]]; then
+            echo "TMPDIR (${TMPDIR:-/tmp}) is inside $name: the build and the tests write there, so no record could stand"
+            return
+        fi
+    done
 }
 # The ctime walk (section 5): the first change under the CDO workspace or the
 # grammar clone since the stamp, or nothing. Only the top `.git` is pruned, on
@@ -2002,8 +2030,8 @@ summarize() {
 # and pass, so a run in which the count rose, or can't be judged, is never green: its
 # verdict line is in oom_said, which fails it (summarize). Another agent's killed
 # process counts too. `memory-kill` in the log folder only serves a later `--summary=`:
-# it says "not judged" from the start, and only the end of a run with a clean last count
-# removes it (the script's last lines).
+# it says "not judged" from the start (on every system since TLS-404), and only the end
+# of a run with a clean last count removes it (the script's last lines).
 oom_first="" oom_said=""
 oom_unjudged="cdo-gate: FAIL: this run did not reach its end, or has no final count of memory kills: not judged. Re-run it."
 oom_read() { # sets events and count; a failed read is no count
@@ -2017,6 +2045,13 @@ oom_start() {
     sys=$(uname -s) && [[ -n "$sys" ]] \
         || { echo "cdo-gate: FAIL: uname -s failed, so whether memory kills are counted is not known; nothing was built"; return 1; }
     if [[ "$sys" != Linux ]]; then
+        # ⟨TLS-404⟩ The marker here too: it also keeps a run that skipped and could not
+        # store its end revalidation from replaying as a PASS when keep_marker's late
+        # write fails too. A clean end removes it, as on Linux.
+        if ! echo "$oom_unjudged" >"$logs/memory-kill"; then
+            echo "cdo-gate: FAIL: cannot write to the log folder $logs; nothing was built"
+            return 1
+        fi
         echo "cdo-gate: memory kills not checked: this system doesn't count them"
         return 0
     fi
@@ -2214,10 +2249,12 @@ if [[ "$layout_only" == 1 ]]; then
     exit 0
 fi
 
-# A past run's summary: the run had a speed phase when it left a status for one.
+# A past run's summary: the run had a speed phase when it recorded one at its
+# start (⟨TLS-406⟩ speed.required), or, for a run from before that, when it left
+# a status for one.
 if [[ -n "$summary_dir" ]]; then
     logs="$summary_dir"
-    [[ -f "$logs/speed.status" ]] && speed=1 || speed=0
+    [[ -f "$logs/speed.required" || -f "$logs/speed.status" ]] && speed=1 || speed=0
     [[ -f "$logs/speed-skipped" ]] && speed_skipped=$(cat "$logs/speed-skipped")
     if [[ -e "$logs/memory-kill" ]]; then
         oom_said=$(cat "$logs/memory-kill" 2>/dev/null)
@@ -2751,6 +2788,15 @@ if [[ "$speed" -eq 1 ]]; then
     fi
 fi
 oom_start || exit 1
+# ⟨TLS-406⟩ That this run has a speed phase, recorded before its build starts:
+# a `--summary=` puts `speed` in its phases by this file, so a speed status that
+# was never written (a failed write, a run killed in the build) fails the replay
+# as it fails the run, instead of dropping the phase from the verdict. After
+# oom_start, so a refusal here leaves the "not judged" marker for a replay.
+if [[ "$speed" -eq 1 ]] && ! : >"$logs/speed.required"; then
+    echo "cdo-gate: FAIL: cannot write $logs/speed.required; nothing was built"
+    exit 1
+fi
 # ⟨TLS-308⟩ The cdo folder is checked (and reset after a new boot or on an empty
 # output: scripts/target_heal.py) before the test build, inside the slot hold, and
 # held shared for the whole run, so no peer resets it under a later phase. The

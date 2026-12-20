@@ -7,6 +7,397 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (ENG-743: d43 names only the tables the IsHandled guard actually skips)
+
+- `d43-event-ishandled-skip` reported, for a caller that checks `IsHandled` after raising an
+  event, EVERY table the caller writes (its whole transitive write set, before and after the
+  call, guarded or not) as skipped by a subscriber that sets `IsHandled := true`: one finding
+  per table. On a workspace whose dependencies are loaded this flooded the report: in a
+  measured private test app, nearly every table named per site (about 99 %) was not guarded at
+  all. Now the guarded writes are those of the code a true `IsHandled` skips: the then-branch of `if not IsHandled then ...` (also inside a top-level `and`), the
+  rest of the routine after `if IsHandled then exit` (also inside a top-level `or`, and also
+  when the then-branch is a `begin ... end` whose last statement is that `exit`), and the
+  else-branches mirrored. A guard of any other shape gives no finding (counted as
+  `skipped.unknownGuardShape`), and a site's guards stop where the `IsHandled` variable is
+  re-bound (another event raised with it, an assignment, a `var` pass to any call).
+  Findings stay one per table, so fingerprints do not change (one finding per site is ENG-745).
+  - Measured against 939324f8a: on the pinned baseline workspace (and a second private
+    workspace) `--scope primary` is unchanged in every detector; at `--scope all` only d43
+    moves: about 8 % of its findings removed, none added, every removal read against the Base
+    App source and confirmed (most at one `RecreateSalesLines` guard that only confirms). A
+    private test app with its production app as a source dependency: about 25 % of its primary
+    d43 findings removed, no other detector moves. The remaining d43 output is still mostly
+    false for a second reason, a
+    saturated may-write set (unrelated routines claiming the same large table set): ENG-746.
+    Speed (`cdo-speed` on the pinned baseline): PASS; instructions x0.9993 (model build) and
+    x1.0004 (round total); peak memory x1.004.
+
+### Added (ENG-741 step B: d66, a hard-coded value for a related field, opt-in)
+
+- New OPT-IN detector `d66-hard-coded-related-value` (low), until its CDO/DO triage. It fires
+  on a primary-app routine that gives a related field a string literal:
+  - `R.F := 'X'` (or a bare `F := 'X'` through the implicit record), `R.SetRange(F, 'X')`,
+    `R.Validate(F, 'X')` or `R.TestField(F, 'X')` on a field with a `TableRelation`: "a code
+    written into the program" (likely);
+  - `R.SetFilter(F, '<text>')` on a field with a `TableRelation`, judged as the value shapes
+    are, when the filter is a plain `|` list of literals (`'HQ|NORTH'`, `'%1'` with a literal
+    argument, taken as a value and never parsed); any filter syntax (`<>`, `=`, `..`, `*`, `?`,
+    `@`, `&`, parentheses) skips the whole filter (`filterSyntax`): a miss rather than reading
+    part of a pattern as a code;
+  - `R.SetFilter(F, '<text>')` on an Option or Enum field where a token of the filter is no
+    member, caption or ordinal (possible: a translated caption is accepted too). `%n`
+    arguments that are literals are read into the filter; a wildcard skips it.
+- Skips, each counted: `parseIncomplete`, `tempRecord`, `blankLiteral`, `tableUnresolved`,
+  `fieldUnresolved`, `relationUnread` (a branch the relation reader did not read),
+  `relationConditional` (an `if` with no final `else`, or a relation that differs by build),
+  `relationConst` (the relation itself fixes the value: `T.F where(F = const(X))`, compared
+  per predicate field), `membersUnknown`, `filterUnread` (a wildcard or a non-literal `%n`),
+  `filterSyntax`, `setupOnly`: a routine reached only from Install/Upgrade codeunit triggers or
+  from `Subtype = Test` codeunits, read from the reverse call graph, and `setupWalkCut` (that
+  walk stopped at its cap: not known, so skipped).
+- Measured against `939324f8a` (`cdo-before-after`, default analyze, d66 being opt-in): on the
+  pinned baseline workspace and two private workspaces nothing moved (no finding added or
+  removed, primary and all; the call graph and dependency-bodies statistics identical), so the
+  dependency enum-extension change below moves no other detector there. d66 opt-in found one
+  intended-seeding site there, true as stated: a setup wizard seeding a default row. Its
+  largest skip is `filterSyntax` (about half the candidates): filters such as `'<>%1'` and
+  `'<>X'`; ENG-747 reads `<>X` / `=X` with one literal so they are judged too.
+- An assignment row (`PVarAssignment`) keeps its string literal as written
+  (`rhs_string_literal`, internal, never serialized).
+- A dependency enum extension's `TargetObject` is now read into `extends_target_name`, as a
+  table extension's is, and `workspace::enum_value_set` gives an enum's full value set: the enum
+  and every extension of it. An extension whose target was not read makes the set not known.
+  This also reaches the literal reach and the program graph's `ObjectNode::extends_target`,
+  which now see a dependency enum extension as extending its enum.
+
+### Added (ENG-741 step A: a field's TableRelation and Option members and captions on the model)
+
+- `ModelField` gains three facts, for the coming d66 detector (a hard-coded value for a
+  related field):
+  - `table_relation`: the `TableRelation` text. From source one entry per `#if` arm (the
+    IR's new `FieldDecl::table_relation`, kept as written, like `calc_formula`); from a
+    symbol-only dependency the `SymbolReference.json` property.
+  - `table_relation_conditional`: some build may have another relation or none (the
+    property sits in an `#if` arm or has a whole-value `#if`), so d66 can skip it.
+  - `option_members`: an Option field's members, in ordinal order, a blank member as `""`,
+    or `None` when they are not known. From source the IR's new `FieldDecl::option_members`,
+    read from the tree's `option_member` nodes: a blank slot (`,,`, a leading or trailing
+    `,`) has no node and is counted from the commas, and comments drop out. An `#if` inside
+    the list, or a property only some builds have, gives "not known". From symbols the
+    `TypeDefinition.OptionMembers` array, else the property split (the array keeps a member
+    that holds a comma).
+  - `option_captions`: the `OptionCaption` split at `,`, or `None`, from source and symbols
+    alike (before this, a symbol field's captions were not read). `FieldDecl::option_caption`
+    now keeps one entry per arm, `None` for an arm that is no plain literal or a property
+    only some builds have, so a dropped arm can no longer make two arms look like one.
+  - Members and captions take the one list every `#if` arm agrees on (`one_known`); an arm
+    not known, or arms that differ, give `None`.
+  - Table-extension fields carry all of these onto the base table. A `modify(F)` block that
+    sets a `TableRelation` is not read.
+- `ModelObject::enum_values`: an Enum's or EnumExtension's own values (name, ordinal,
+  caption), from source (the IR's `EnumValueDecl` gains `ordinal` and `caption`) and, new,
+  from a symbol-only dependency's `SymbolReference.json` (`Values`: `Ordinal` absent means 0,
+  the caption is a `Caption` property). It is a field of its own, apart from `enum_impls`,
+  whose `None` tells the literal reach that a symbol-only enum's values were not read.
+- `table_relation::read_relation` reads a relation text into its branches: each branch's
+  target (its dotted segments; whether `A.B` is a table and its field is left to the model),
+  its `if` condition on host fields and its `where` filters on target fields (field,
+  `const`/`filter`/`field`, value), whether a final `else` exists, and whether the branch was
+  read at all. It skips comments and `#if` lines inside the text. A shape it does not know
+  marks the branch unread, never drops it. A test checks that its targets equal the
+  declared-references pass's on source.
+- The IR cache format moves from 8 to 9 (`IR_FORMAT`): the new `FieldDecl` and
+  `EnumValueDecl` facts, and `FieldDecl::option_caption`'s new shape.
+
+### Added (TLS-414: `scripts/build-host`, server1 as a second, untimed build host for the lanes)
+
+- `scripts/build-host run [--cdo] [--lane <name>] [--fetch <path>]... -- <command>` runs a
+  command on server1, for a lane's inner loop, break proofs, goldens, before/after
+  comparisons and presubmits. It sends the lane's working tree as it is, uncommitted and new
+  files included, ignored ones never. The tree goes as one commit over ssh to a bare repo
+  on server1 (`refs/build/<sha>`, deleted once checked out; never GitHub), with the grammar
+  commit the tree's stamp names. Each lane keeps one worktree there, so its builds stay
+  warm. The command runs with cargo and the tests capped to the host's cores 0-7 and
+  `BUILD_HOST_DATA` at the read-only data there. Its output streams back and is kept in
+  `/work/.al-sem/build-host/runs/<run>/` with every `--fetch` path (copied there while the
+  run still holds its lane; a path that leaves the worktree, through a symlink too, is
+  refused). The exit is the command's own, read from the run's last line when ssh itself
+  ended cleanly (so a 255 of the command is not ssh's); 75 means nothing ran or the
+  connection was lost. The pushes read no global or system git config and use ssh only,
+  so no URL rewrite can send them anywhere but server1. A tree with an assume-unchanged or
+  skip-worktree entry is refused (git cannot see its edits).
+- server1's own slot, apart from the Snapdragon's CDO slot: at most 2 runs at a time, one
+  run per lane, and `--cdo` runs one at a time with `CDO_WS` at the workspace named in
+  server1's own `~/work/build-host.conf` and a slot folder of server1's own. Each run
+  waits up to 30 minutes for its slot and memory (6 GB free, 20 GB for `--cdo`, counted as
+  the smaller of MemAvailable and the room the user's cgroup has left, page cache not
+  counted as used). A process the command leaves behind holds no run or CDO slot, but
+  keeps its lane's (the lane's worktree is still in use).
+- Its results are advisory, like a local run: no gate-passed record, no tree stamp, no
+  presubmit record here. land still runs or re-proves every CDO phase on the Snapdragon.
+  Never a timed run, never `land`.
+- `scripts/build-host status`: one line (cores, GB free, the slots, the lanes there).
+- Tests: `build_host::*`, with a stub `ssh` whose "server1" is a scratch home folder.
+
+### Fixed (ENG-750: d42 read every quoted load field as missing; dependency tables get their keys)
+
+- d42 (cross-call wrong SetLoadFields) compared the caller's narrow with the callee's needs as
+  raw text: a `SetLoadFields("Send Code")` argument keeps its quotes, the field the callee reads
+  does not, so every quoted field (most real field names) counted as missing and d42 fired on a
+  narrow that already sufficed. This was every d42 finding sampled on a live private workspace.
+  Both sides are now compared as normalized names; the finding text still shows them as written.
+- A table loaded from a dependency's `SymbolReference.json` reached the model with no keys:
+  the symbols list them, and the symbol reader parsed them, but the model row was built with
+  none. So no detector could see such a table's primary key: d42 kept its primary-key fields
+  (always loaded) in what a callee needs, d3 counted them as uncovered reads, and d10 read such
+  a table's keys as not known.
+- The model now holds the table's ENABLED keys, in declared order: a key whose `Enabled`
+  property is `0` or `false` (any case) is left out, so the primary key is the first enabled
+  key. Members resolve as a source table's do: a declared field by name (any case), a system
+  field by its fixed number, and a name that matches no field is kept as an unresolved member,
+  never dropped (ENG-217). The symbol reader keeps every key with its flag.
+- Expected effect: detectors reading a dependency table's keys now see them. A workspace
+  table extension's key on such a table no longer stands in for its primary key. Outputs that
+  name keys see them too: `query touches` and `explain --field` list the dependency keys that
+  hold a field, a table relation to a dependency table gets a decided primary-key verdict,
+  and d66 reads a dependency table's primary-key field. On the pinned baseline workspace the
+  analyzer's findings moved only for d42 (the quoting fix), and the explain/query/digest
+  output goldens did not move.
+- The partner sides of these name comparisons (the primary-key and FlowField name sets,
+  d3's field reads, d56's key-reassignment check) read field names the same way, so a name
+  holding `""` matches on both sides.
+- Tests: `symbol_keys_reach_the_abi_with_their_enabled_flag`,
+  `dep_table_keys_are_its_enabled_keys_resolved`, and the CLI rows in
+  `cli_eng750_d42_dep_keys` (a symbol table's primary key; a quoted narrow that covers the
+  callee's field, and one that does not).
+
+### Changed (TLS-405: `cdo-gate` records nothing when `TMPDIR` is inside a walked folder, and says so up front)
+
+- When `TMPDIR` (by its real path, so through a symlink too) is inside the CDO workspace's
+  git top or the grammar clone, the folders the end-of-run ctime walk checks, the run now
+  writes no pass record and skips nothing under `--skip-proven`, and says why: "TMPDIR (...)
+  is inside the CDO workspace: the build and the tests write there, so no record could
+  stand". The run itself goes on. A root's top `.git`, which the walk leaves out, is allowed;
+  a relative `TMPDIR` records nothing either (each process would read it from its own
+  working folder).
+- This reverses TLS-402's `tmpdir_in_workspace_still_records`, which held only with stub
+  phases. A real run writes into `TMPDIR` through bash (a here-string over about 64 KiB, such
+  as the checkout's `git ls-tree` listing, goes to a temp file), cargo, rustc and the tests,
+  so the walk would refuse at the end anyway, with a less clear reason. One check covers every
+  writer. Tests: `skip_proven::tmpdir_in_a_walked_folder_records_nothing` (with controls that
+  still record) and `skip_proven::tmpdir_in_a_walked_folder_skips_nothing`, both red on the
+  old script; they replace TLS-402's two TMPDIR tests (the walk's own workspace check keeps
+  its test).
+
+### Added (ENG-719 phase 1: d68 existence check never read, d69 FindFirst before a Next() loop)
+
+- New OPT-IN detector `d68-existence-check-reads-row` (low): `FindFirst`, `FindLast`,
+  `FindSet` or `Find('-')`/`Find('+')` on a local record used only for its Boolean result (an
+  `if`/`while` condition whose branch depends on it, or `exit(R.FindFirst())`), with the row
+  never read afterwards. "Afterwards" is later in the routine, or anywhere in a loop around the
+  check (a later iteration); a read is a field access, a record operation that needs the row, a
+  call that takes the record or one of its fields (by value too), a whole copy (`V := R`,
+  `exit(R)`), or `Copy`/`TransferFields` from it; `with` skips the routine. Whatever it cannot
+  judge counts as a read, so it misses findings rather than making false ones. `Find()` and
+  `Find('=')` are never candidates: they search the record's key values, and on BC 28.4 Linux
+  they returned false where `IsEmpty` said rows exist (probe:
+  `/work/.al-sem/engine-notes/eng718-719-probe2/RESULTS.md`). Severity low and no cost figure:
+  `Count() = 0`, `IsEmpty`, `FindFirst` and `FindSet` each ran one SQL statement reading at most
+  one row at 0, 1 and 5,000 matching rows (`.../eng718-719-probe/RESULTS.md`); the SQL-side
+  difference is not observable with those counters, which is why CentralGauge's "medium" for this
+  shape is low here. `Count() = 0` waits for ENG-737 (a comparison is not tied to its operation
+  today). `overlapsRule`: LinterCop `LC0081`.
+- New OPT-IN detector `d69-findfirst-before-next-loop` (low): a `repeat ... until R.Next() = 0`
+  loop that exhausts `R` (`PLoop::exhausting_advance`) started by `R.FindFirst()`, either the
+  statement just before it or `if R.FindFirst() then <the loop>` with the loop as the whole
+  branch; paired through the statement tree, never by line. A loop that moves, re-filters or
+  re-keys its own record (a repositioning record operation from d10's shared list, an extra
+  `Next`, or a non-read-only member call such as `SetRecFilter`) does not fire (skip
+  `loopRepositions`): FindFirst and FindSet are then not shown equivalent. `overlapsRule`:
+  CodeCop `AA0233`.
+- Triage (CDO and DO give identical findings; every finding read in source; counts only): d68
+  2 findings, 2 true; d69 2 findings, 1 true, 1 a loop calling `SetRecFilter` on its own record
+  (fixed by the guard above); d70 0 findings (45 candidates, all id 0). Too few to judge the
+  30 % bar, so all three stay opt-in; CentralGauge enables them with `--detector`. With the
+  guard, d69 has 1 finding (the true one). Measured against `72123d8cd` (ENG-718 + ENG-719
+  together): `cdo-before-after` on CDO and DO, default analyze, moved nothing (0 added, 0
+  removed, primary and all), the call graph and dependency-bodies statistics identical;
+  cdo-speed PASS, model build instructions x1.0002, round total x0.9997, peak memory x0.983.
+- Both stay opt-in until their CDO/DO triage. Goldens: the registry-derived lists gain d68 and
+  d69 and nothing else (20 cli-a stats and 20 json "all" arrays, 44 SARIF rule lists); the
+  `ids_parent_baseline` record re-minted at `4516139d5+ENG-719` for d68's two true positives in
+  the corpus. Tests: `cli_eng719_d68_d69` (16 D68 and 9 D69 rows), one break per guard.
+
+### Added (ENG-718: d70, a hard-coded object id, and the `overlapsRule` field)
+
+- New OPT-IN detector `d70-hard-coded-object-id` (severity low). It fires on a primary-app
+  call that names an object by its number: `Codeunit|Page|Report|XmlPort|Query` start methods
+  on the keyword (`Codeunit.Run(50000)`, `Page.RunModal(21, Rec)`, `Report.SaveAsPdf(..)`),
+  the background starts (`StartSession`, `TaskScheduler.CreateTask`,
+  `CurrPage.EnqueueBackgroundTask`) and `RecordRef.Open(N)`. The forms come from the engine's
+  own lists (`dataset::keyword_run_kind`, `background::STARTERS`). Only an integer literal id
+  counts. Id 0 never fires (`Page.Run(0, Rec)` runs the default page; skip `idZero`). An id
+  found among the loaded objects of that kind names the object (`Codeunit::"Name"`,
+  confidence confirmed). An id not found reads "not in the workspace or its dependencies",
+  confidence possible: an installed app outside the closure may hold it. It is opt-in until
+  its CDO/DO triage; it becomes default only under 30 % false positives. Goldens: the
+  registry-derived lists gain d70 and nothing else (20 cli-a stats and 20 json "all" arrays,
+  44 SARIF rule lists).
+- Findings that another analyzer also reports carry the rule: JSON `overlapsRule`, SARIF
+  result `properties.overlapsRule`. One table in the projection
+  (`projection::OVERLAPS_RULES`, detector + rootCauseKey prefix + rule) decides it; today
+  d70 -> LinterCop `LC0012`. Findings without a rule print as before, and the field is not
+  in the fingerprint. `tests/cli/cli_eng718_d70_object_ids.rs` proves each table row
+  against a key its detector really emits.
+
+### Added (TLS-403: which source edits a finding's two keys survive, measured and pinned)
+
+- `docs/fingerprints.md` has a new section, "What an edit does to the keys". Neither key
+  holds a file path or a line. Both keys stay the same when the object moves to another
+  file and its routines are swapped, a local the findings do not name is renamed, or a
+  statement of another kind is added above. The findings' own record variables renamed, or
+  a `Modify` or `Get` on the same variable added above, changes `fingerprint` (ENG-28's site
+  key; d4 keeps it on the added `Get`) but not `looseFingerprint`. It also says that
+  `--baseline` matches `fingerprint` only; ENG-730 is the card for a baseline that matches
+  loose keys. Asked by CentralGauge (Q-10).
+- The same section says that keys can be reused: an operation added above as the first of
+  its kind on a variable takes both keys the old first one had. A baseline then suppresses
+  the new finding and reports the old one as new (the count stays right). The test pins it;
+  ENG-733 is the card to fix it.
+- `tests/cli/cli_tls403_fingerprint_edits.rs` pins these through the real binary on a
+  fixture that fires d1, d3, d4, d10, d22, d34 and d53, one case per edit, each finding
+  matched to its statement by a tag comment. Hashing the raw site ordinals (fingerprints
+  before ENG-28) turns the cases that depend on site keys red.
+
+### Fixed (TLS-406: a `cdo-gate --summary=` replay keeps the speed phase whose status was lost)
+
+- A replay decided whether a run had a speed phase only from `speed.status`. When that
+  one write failed (a full disk, a lost write) and the test phases passed, the live run
+  FAILed with speed "missing", but its replay left speed out and said PASS. A run with a
+  speed phase now writes `speed.required` before its builds start (a failed write
+  refuses, nothing built), and a replay counts the phase when either file is there; a
+  run from before this change keeps the old rule; the refusal comes after the memory-kill
+  marker, so its replay says "not judged". Tests:
+  `skip_proven::lost_speed_status_still_fails_its_replay` (red on the old script) and
+  `skip_proven::unwritable_speed_required_refuses_before_any_build`.
+- (TLS-407) `skip_proven::non_linux_replay_keeps_not_judged` now also checks the
+  "not judged" marker's exact bytes, since the replay prints the same line for an empty
+  or unreadable marker.
+
+### Fixed (TLS-404: `cdo-gate` writes its "not judged" marker on every system, and two TLS-401 guards get tests of their own)
+
+- On a system that does not count memory kills (not Linux), `cdo-gate` wrote no
+  `memory-kill` marker at the start. A run that skipped phases, saw its inputs move, and
+  then failed to store its end revalidation and to write the late marker FAILed live, but
+  `--summary=` saw neither file and said PASS. The marker ("not judged") is now written at
+  the start on every system and removed only by a run that ends cleanly, as on Linux. A
+  non-Linux run stopped before its end now replays as "not judged" too.
+- Three tests in `tests/tooling/skip_proven.rs`: the non-Linux case above (`uname -s`
+  stubbed); a failed store that leaves an EMPTY regular `pass/recheck`, which a replay reads
+  as "nothing moved", so only the kept marker stops a PASS; and a phase-key hash that prints
+  a correct digest but exits nonzero, which must give every phase "no ctx". Each is red with
+  its guard removed.
+
+### Fixed (ENG-714: one binding of a test's handlers, followed by every reader)
+
+- A `[Test]` routine's `[HandlerFunctions('A,B')]` is bound by one rule everywhere: a routine of
+  the test's object with that name, a handler attribute (any of the 12 kinds) and a build the
+  test may share (`member_catalog::bound_test_handlers`, which the engine's `test-handler` edges
+  used since ENG-691).
+  - `alsem graph` (bc-dev-mcp's test selection): `testHandler` edges go to exactly those
+    routines. Before, any non-trigger routine of the object with that name, handler or not, in
+    any build, and from any routine, `[Test]` or not. A name that names no routine of the
+    object gets an `Open` `testHandler` edge into the universal hub `h:any`, so that test's
+    selection stays incomplete instead of losing it.
+  - `query touches --direction up` and `explain --callers-context`: the code-call relation now
+    follows a test into its bound handlers, so a test whose only path to the routine runs
+    through its handler and then dependency code is listed in `throughDependency` (it was
+    listed nowhere). The solve graph's caller list and this relation agree again on local code.
+    The callers line now reads "... event dispatch, the handlers a test runs)".
+  - `digest --tests`' coverage reads the engine's `test-handler` edges instead of its own name
+    binding, so a routine named in `HandlerFunctions` that carries no handler attribute no
+    longer counts as run by the test.
+  - Measured against 2717e25fc: on DO's test apps every `HandlerFunctions` name already names
+    a handler of the test's own build, so `alsem graph` is byte-identical (Test: 233
+    `testHandler` edges, TestDemoApp: 14; TestFR has none). `cdo-before-after` on CDO, DO Cloud,
+    DO Test and DO TestDemoApp: no finding, fingerprint or call-graph number moved. The moved
+    case is pinned on a fixture (a name naming a non-handler routine, and one naming no
+    routine). Speed (`cdo-speed`, CDO, against 2717e25fc): PASS; instructions x1.0004 (model
+    build) and x0.9985 (round total); peak memory x1.015.
+
+### Fixed (ENG-720: d10 fires only where a loop's own write moves its record, as measured)
+
+- d10 (`d10-self-modifying-loop`) fired on every `Modify`, `ModifyAll`, `Validate`, `Delete`,
+  `DeleteAll` or `Rename` of the record whose `Next()` drives the loop, so the documented safe pattern
+  (`FindSet(true)`, change a field, `Modify`) read as a high finding (CentralGauge Q-6). Measured on
+  BC 28.4 Linux (`/work/.al-sem/engine-notes/eng720/probe/RESULTS.md`: 29 scenarios, 300 rows, and
+  1000 committed rows; to be confirmed on a Windows Cronus): `Next()` continues from the record's
+  position in the CURRENT key's order. A field that only leaves the loop's filter is safe in every
+  direction and step probed (300 of 300 and 1000 of 1000 rows visited once); a field of the current
+  key skips the rest of the set (999 of 1000 rows missed), the key's second member too (269 of 300);
+  `Delete` of the current record is safe; `Rename`, `DeleteAll` and `ModifyAll` of a filter field end
+  or reorder the loop; a primary-key field assigned before `Modify` is a runtime error.
+- d10 now fires when a field the loop changes on that record is in the key it walks (every member of
+  the key its `SetCurrentKey` selects, its arguments, and the primary key), for a primary-key write
+  before `Modify` (its own text: a runtime error), `Rename`, `DeleteAll`, and `ModifyAll` of a filter
+  or key field. It no longer fires on a filtered-only field, a plain field, `Delete`, or `ModifyAll`
+  of a plain field. Each finding text names the safe shape and why this one is not.
+- Whatever the engine cannot see keeps the old firing: the key of a parameter, global or implicit
+  `Rec` (the caller's), a record copied (`Copy` carries the key; `R := Other` does not, measured) or
+  passed to a call, writes inside `with`, a whole-record assignment, `Clear`/`Init`/`TransferFields`,
+  a `Validate` or `ModifyAll` field that is not a literal, a conditional or unresolved key, and the
+  fields written by the triggers and subscribers the operation runs (`OnValidate` in the table and
+  its extensions, `OnBefore/AfterValidateEvent`, `OnModify`, `OnBeforeModifyEvent`) when one of them
+  makes a call or the engine cannot read it. A loop body that re-reads, re-filters or advances its
+  own record (`Get`, `Find`, `Reset`, `SetRange`, a `Next` besides the loop's own advance in its
+  `until` or `while` condition; not measured, ENG-726) keeps firing too, with its own text.
+- **The narrowing applies only to loops over the workspace's own tables.** The trigger and
+  subscriber writes come from the model's trigger and table-event call edges, which exist only for
+  workspace code: a dependency's routes are no edge, and an app loaded from symbols only carries no
+  trigger. So a loop over another app's table (Customer, Sales Header, Item...) keeps the old firing,
+  its finding saying "the engine cannot see this table's triggers and subscribers"; ENG-731 reads
+  dependency triggers to narrow those too. A workspace table's effects count as all seen only when
+  no loaded app depends on the workspace (every `.app` in the package folders is loaded, and one
+  that sees the workspace app may subscribe to its tables, unread from symbols), the workspace app
+  and the program's table scope are known, and no code was lost to a parse error anywhere (a lost
+  subscriber may run here); otherwise the finding says which. Inside a trigger or subscriber, a
+  call, a record operation that may change the record (another field's `Validate`, `Init`,
+  `TransferFields`, `Get`) or a whole-record assignment makes its effect not known; a write counts
+  on the record the operation runs on (a trigger's `Rec`, a subscriber's first parameter), not its
+  `xRec` or a local. `Modify`/`ModifyAll` also set `SystemModifiedAt`/`SystemModifiedBy`, which a
+  key may name, and `CalcSums` in the loop overwrites the summed fields. A call takes the record
+  through a `var` (or `Variant`) parameter of a workspace procedure, or as a field a platform
+  method may write (the AL compiler's own table of `var` parameters, `platform_writes`, e.g.
+  `UploadIntoStream`'s file name); a field read by `Message`/`Format`, a by-value parameter and a
+  read-only record method such as `FieldCaption` do not. d10 declares no new need.
+- **On CDO and DO the narrowing is on**: neither has an app that depends on it, lost code or an
+  unknown scope (no kept finding gives those reasons), so it helps those workspaces, not only
+  small ones like CentralGauge's.
+- Golden moves: `ws-d10-self-mod`'s finding text (its table declares no keys, so the key is not
+  known); `ws-rollup-multi-detector`'s terminal rollup, 3 to 2 detectors agree (its loop sets a plain
+  field); the `ids_parent_baseline` record re-minted for 15 removed d10 findings (`ws-d56` 1, `ws-d60`
+  13, `ws-rollup-multi-detector` 1); `tests/ir-l2-goldens/l2_features.snapshot`, 110 routine hashes,
+  because each loop now carries `PLoop::condition_ops` (the record operations of a `while` loop's own
+  condition; never serialized, printed by the snapshot's Debug): with that field removed, all 1,160
+  routines hash to their committed values. TLS-403's fingerprint-edit fixture needs d10 to fire, and
+  its loop changed a field in no key; it now walks a key on that field (`SetCurrentKey(Qty)`).
+- d10 never fired on an `Insert` into the iterating table and still does not; rows inserted ahead of
+  the cursor are visited (measured), which ENG-725 takes up. ENG-726 (a `Get`/`Find` on the driver
+  inside its loop) and ENG-727 (a second variable moving the row) are carded, as are ENG-731
+  (dependency tables) and ENG-732 (`Delete(true)` trigger writes, quoted spellings, `#if`-split
+  triggers).
+- Tests: `cli_eng720_d10_key_moves` (36 firing rows with their kind of finding, 10 safe loops that
+  must not fire, a dependency-table test and a lost-subscriber / app-above test); one discrimination
+  proof per guard (32 breaks, each failing exactly its rows). Measured against `27e950baa`
+  (`cdo-before-after`): only d10 moved, by removals only; CDO primary 75 to 42 and all 343 to 284,
+  DO primary 73 to 40 and all 339 to 280; 0 added; call graph and dependency-bodies statistics
+  identical. Kept on CDO primary: 32 key not known (12 the record passed to a call, 10 the caller's
+  key, 9 a `RecordRef`), 6 dependency tables, 2 repositions, 2 writes not known. A sampled triage
+  against CDO source: 15 of 15 removed findings correct; the 10 kept loops all safe in fact, 5 with a
+  reason that is weaker than it reads (ENG-735: `RecRef.GetTable` read as changing the record;
+  ENG-736: a single-key table's parameter, a loop that changes no field). cdo-speed: PASS, model
+  build instructions x1.0005, round total x1.0007, peak memory x1.004.
+
 ### Fixed (ENG-706: a bare call keeps its maybe-absent procedure beside what the search finds)
 
 - A bare call `Name(...)` whose procedure may be absent from the call's build (its file sets its

@@ -43,6 +43,7 @@
 //!   - `PRecordOperation.run_trigger`
 //!   - `PRecordOperation.receiver_is_record_ref`
 //!   - `PLoop.exhausting_advance`
+//!   - `PLoop.condition_ops`
 //!   - `PRecordVariable.is_receiver`
 //!   - `PRecordVariable.is_implicit`
 //!   - `PVariableSymbol.fixed_local`
@@ -53,6 +54,7 @@
 //!   - `PVarAssignment.lhs_text`
 //!   - `PVarAssignment.rhs_text`
 //!   - `PVarAssignment.ternary_leaf`
+//!   - `PVarAssignment.rhs_string_literal`
 //!   - `PConditionReference.platform`
 //!   - `PCFNNode.rare`
 //!   - `PCFNNode.source_range`
@@ -813,6 +815,12 @@ pub struct PLoop {
     /// golden moves; deserialized goldens default it to `None`.
     #[serde(skip)]
     pub exhausting_advance: Option<(String, String)>,
+    /// ENG-720: the ids of the record operations in a `while` loop's condition (its own advance,
+    /// `while R.Next() <> 0 do`), in walk order; empty for any other loop. d10 reads it to tell
+    /// the loop's own `Next` from an extra one in its body. INTERNAL-ONLY like
+    /// `exhausting_advance`.
+    #[serde(skip)]
+    pub condition_ops: Vec<String>,
 }
 
 /// Excludes the serde-skipped `exhausting_advance`, like the other
@@ -1019,6 +1027,12 @@ pub struct PVarAssignment {
     /// INTERNAL-ONLY (`serde(skip)`, excluded from PartialEq).
     #[serde(skip)]
     pub ternary_leaf: bool,
+    /// ENG-741 (d66): the value as the text of a string literal, as written (`'HQ'` gives
+    /// `HQ`, `''` inside read as `'`), when the value (this leaf) is one; `rhs_literal_value`
+    /// folds the case and cannot tell a text from a number. INTERNAL-ONLY like
+    /// `rhs_identifier`, and excluded from `PartialEq`.
+    #[serde(skip)]
+    pub rhs_string_literal: Option<String>,
 }
 
 /// MANUAL PartialEq: compares exactly the SERIALIZED L2 contract surface.
@@ -1808,7 +1822,7 @@ mod tests {
                 pending = false;
             }
         }
-        assert_eq!(actual.len(), 30, "scanner found {actual:?}");
+        assert_eq!(actual.len(), 32, "scanner found {actual:?}");
         assert_eq!(documented, actual);
     }
 
